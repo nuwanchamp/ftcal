@@ -1,0 +1,6 @@
+{
+  "name": "Vecta Form",
+  "description": "Interactive 3D calisthenics bodybuilding anatomy atlas with selectable muscles and real-time animated humanoid exercise demonstrations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

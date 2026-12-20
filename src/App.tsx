@@ -1,0 +1,507 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Pause,
+  Play,
+  RotateCcw,
+  Square,
+} from 'lucide-react';
+import { AnatomyViewport, type CameraRequest } from './components/AnatomyViewport';
+import { InspectorDrawer, type DrawerTab } from './components/InspectorDrawer';
+import { MUSCLES } from './data/calisthenicsData';
+import { EXERCISE_SUB_MUSCLES, SUB_MUSCLES } from './data/subMuscles';
+import type {
+  CameraPreset,
+  Exercise,
+  MuscleId,
+  RoutineItem,
+  StancePreset,
+  StudioTheme,
+  SubMuscleId,
+} from './types/anatomy';
+
+const STORAGE_KEY = 'vecta_form_routine_v1';
+
+const CAMERA_PRESETS: Record<
+  CameraPreset,
+  { label: string; azimuth: number; polar: number; distance: number; targetY: number }
+> = {
+  hero: { label: 'Hero', azimuth: 0.14, polar: 1.46, distance: 3.45, targetY: 0.96 },
+  front: { label: 'Front', azimuth: 0, polar: 1.48, distance: 3.4, targetY: 0.96 },
+  back: { label: 'Back', azimuth: Math.PI, polar: 1.46, distance: 3.4, targetY: 0.96 },
+  side: { label: 'Side', azimuth: Math.PI / 2, polar: 1.46, distance: 3.4, targetY: 0.96 },
+};
+
+function loadInitialRoutine(): RoutineItem[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export default function App() {
+  const [selectedMuscle, setSelectedMuscle] = useState<MuscleId | null>('chest');
+  const [selectedSubMuscle, setSelectedSubMuscle] = useState<SubMuscleId | null>('chest_upper');
+  const [hoveredSubMuscle, setHoveredSubMuscle] = useState<SubMuscleId | null>(null);
+  const [activeExercise, setActiveExercise] = useState<Exercise | null>(null);
+  const [stance, setStance] = useState<StancePreset>('flex');
+  const [studioTheme, setStudioTheme] = useState<StudioTheme>('studio');
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('hero');
+  const [cameraRequest, setCameraRequest] = useState<CameraRequest | null>(null);
+
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>('atlas');
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+
+  const [isPlaying, setIsPlaying] = useState(true);
+  const [speed, setSpeed] = useState<number>(1);
+  const [phase, setPhase] = useState<number>(0);
+  const [scrubPhase, setScrubPhase] = useState<number | null>(null);
+
+  const [routine, setRoutine] = useState<RoutineItem[]>(loadInitialRoutine);
+  const camReqCounter = useRef(0);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(routine));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [routine]);
+
+  const sendCamera = useCallback(
+    (azimuth: number, polar: number, distance: number, targetY: number) => {
+      camReqCounter.current += 1;
+      setCameraRequest({
+        id: camReqCounter.current,
+        azimuth,
+        polar,
+        distance,
+        targetY,
+      });
+    },
+    [],
+  );
+
+  const applyCameraPreset = useCallback(
+    (preset: CameraPreset) => {
+      setCameraPreset(preset);
+      const p = CAMERA_PRESETS[preset];
+      sendCamera(p.azimuth, p.polar, p.distance, p.targetY);
+    },
+    [sendCamera],
+  );
+
+  const handleSelectMuscle = useCallback(
+    (muscleId: MuscleId | null) => {
+      setSelectedMuscle(muscleId);
+      setSelectedSubMuscle(null);
+      setActiveExercise(null);
+      setDrawerTab('atlas');
+      setDrawerOpen(true);
+      if (muscleId) {
+        const info = MUSCLES[muscleId];
+        sendCamera(info.focusAzimuth, 1.44, 2.75, Math.max(0.68, info.focusY * 0.92));
+      }
+    },
+    [sendCamera],
+  );
+
+  const handleSelectSubMuscle = useCallback(
+    (subId: SubMuscleId | null) => {
+      setSelectedSubMuscle(subId);
+      setSelectedMuscle(subId ? SUB_MUSCLES[subId].parentId : null);
+      setActiveExercise(null);
+      setDrawerTab('atlas');
+      setDrawerOpen(true);
+      if (subId) {
+        const info = SUB_MUSCLES[subId];
+        sendCamera(info.focusAzimuth, 1.44, 2.65, Math.max(0.68, info.focusY * 0.94));
+      }
+    },
+    [sendCamera],
+  );
+
+  const handlePlayExercise = useCallback(
+    (exercise: Exercise) => {
+      setActiveExercise(exercise);
+      setSelectedMuscle(exercise.primaryMuscles[0] ?? null);
+      setSelectedSubMuscle(EXERCISE_SUB_MUSCLES[exercise.id]?.primary[0] ?? null);
+      setIsPlaying(true);
+      setScrubPhase(null);
+      setPhase(0);
+      setDrawerTab('atlas');
+      setDrawerOpen(true);
+
+      const azimuth =
+        exercise.cameraView === 'front'
+          ? 0.08
+          : exercise.cameraView === 'back'
+            ? Math.PI - 0.14
+            : exercise.cameraView === 'side'
+              ? 1.48
+              : 0.72;
+      sendCamera(azimuth, 1.34, exercise.cameraDistance, exercise.cameraY);
+    },
+    [sendCamera],
+  );
+
+  const handleStopExercise = useCallback(() => {
+    setActiveExercise(null);
+    setScrubPhase(null);
+    setIsPlaying(true);
+    applyCameraPreset('hero');
+  }, [applyCameraPreset]);
+
+  const handleResetView = useCallback(() => {
+    if (activeExercise) {
+      const azimuth =
+        activeExercise.cameraView === 'front'
+          ? 0.08
+          : activeExercise.cameraView === 'back'
+            ? Math.PI - 0.14
+            : activeExercise.cameraView === 'side'
+              ? 1.48
+              : 0.72;
+      sendCamera(azimuth, 1.34, activeExercise.cameraDistance, activeExercise.cameraY);
+    } else {
+      applyCameraPreset('hero');
+    }
+  }, [activeExercise, applyCameraPreset, sendCamera]);
+
+  const handleAddToRoutine = useCallback((exercise: Exercise) => {
+    setRoutine((prev) => {
+      if (prev.some((item) => item.exerciseId === exercise.id)) return prev;
+      return [
+        ...prev,
+        {
+          exerciseId: exercise.id,
+          sets: parseInt(exercise.sets, 10) || 3,
+          reps: exercise.reps,
+        },
+      ];
+    });
+  }, []);
+
+  const handleRemoveFromRoutine = useCallback((exerciseId: string) => {
+    setRoutine((prev) => prev.filter((item) => item.exerciseId !== exerciseId));
+  }, []);
+
+  const handleUpdateRoutineItem = useCallback(
+    (exerciseId: string, sets: number, reps: string) => {
+      setRoutine((prev) =>
+        prev.map((item) =>
+          item.exerciseId === exerciseId ? { ...item, sets, reps } : item,
+        ),
+      );
+    },
+    [],
+  );
+
+  const handleNavClick = useCallback((nextTab: DrawerTab) => {
+    setDrawerTab(nextTab);
+    setDrawerOpen(true);
+  }, []);
+
+  // Keyboard shortcuts: H hides/shows controls, Space toggles animation play/pause
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (e.key === 'h' || e.key === 'H') {
+        setDockCollapsed((prev) => !prev);
+      } else if (e.code === 'Space' && activeExercise) {
+        e.preventDefault();
+        setScrubPhase(null);
+        setIsPlaying((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeExercise]);
+
+  const activeMuscleLabel = activeExercise
+    ? `${activeExercise.name} · ${(EXERCISE_SUB_MUSCLES[activeExercise.id]?.primary ?? []).map((s) => SUB_MUSCLES[s].name).join(', ')}`
+    : selectedSubMuscle
+      ? `Click any sub-muscle · ${SUB_MUSCLES[selectedSubMuscle].name} active`
+      : selectedMuscle
+        ? `Click any muscle to inspect · ${MUSCLES[selectedMuscle].name} active`
+        : 'Click any muscle to inspect exercises';
+
+  return (
+    <div className="relative h-screen w-screen overflow-hidden bg-[#3a3f44]">
+      {/* Full-viewport 3D WebGL Anatomy Canvas */}
+      <AnatomyViewport
+        selectedMuscle={selectedMuscle}
+        selectedSubMuscle={selectedSubMuscle}
+        hoveredSubMuscle={hoveredSubMuscle}
+        activeExercise={activeExercise}
+        stance={stance}
+        studioTheme={studioTheme}
+        isPlaying={isPlaying}
+        speed={speed}
+        scrubPhase={scrubPhase}
+        drawerOpen={drawerOpen}
+        cameraRequest={cameraRequest}
+        cameraPreset={cameraPreset}
+        onSelectSubMuscle={handleSelectSubMuscle}
+        onHoverSubMuscle={setHoveredSubMuscle}
+        onPhaseChange={setPhase}
+      />
+
+      {/* Minimal 3-Zone Top Bar */}
+      <header className="pointer-events-none fixed left-0 right-0 top-0 z-30 flex h-14 items-center justify-between gap-6 px-5">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveExercise(null);
+            applyCameraPreset('hero');
+          }}
+          className="pointer-events-auto whitespace-nowrap shrink-0 font-display text-lg font-semibold tracking-tight text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.5)] transition-opacity hover:opacity-85"
+        >
+          Vecta Form
+        </button>
+
+        <nav className="pointer-events-auto flex items-center gap-6 text-sm font-medium">
+          {(
+            [
+              { id: 'atlas', label: 'Atlas' },
+              { id: 'exercises', label: 'Exercises' },
+              { id: 'routine', label: `Routine${routine.length > 0 ? ` (${routine.length})` : ''}` },
+            ] as const
+          ).map((item) => {
+            const isActive = drawerOpen && drawerTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleNavClick(item.id)}
+                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors drop-shadow-[0_1px_4px_rgba(0,0,0,0.45)] ${
+                  isActive
+                    ? 'border-b-2 border-[#c8ff00] text-white'
+                    : 'border-b-2 border-transparent text-[#dce2e8] hover:text-white'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        <button
+          type="button"
+          onClick={handleResetView}
+          className="pointer-events-auto flex whitespace-nowrap shrink-0 items-center gap-1.5 rounded-xl border border-white/15 bg-[#14171b]/88 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:border-[#c8ff00]/60 hover:text-[#c8ff00]"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          Reset View
+        </button>
+      </header>
+
+      {/* Quiet bottom-left context hint on desktop (hidden when dock collapsed or drawer covers) */}
+      {!dockCollapsed && (
+        <div className="pointer-events-none fixed left-5 top-16 z-10 hidden text-xs text-white/75 drop-shadow-[0_1px_4px_rgba(0,0,0,0.55)] md:block">
+          {activeMuscleLabel}
+        </div>
+      )}
+
+      {/* Collapsible Right Inspector Drawer */}
+      <InspectorDrawer
+        open={drawerOpen}
+        tab={drawerTab}
+        selectedMuscle={selectedMuscle}
+        selectedSubMuscle={selectedSubMuscle}
+        activeExercise={activeExercise}
+        routine={routine}
+        onClose={() => setDrawerOpen(false)}
+        onSelectMuscle={handleSelectMuscle}
+        onSelectSubMuscle={handleSelectSubMuscle}
+        onPlayExercise={handlePlayExercise}
+        onStopExercise={handleStopExercise}
+        onAddToRoutine={handleAddToRoutine}
+        onRemoveFromRoutine={handleRemoveFromRoutine}
+        onUpdateRoutineItem={handleUpdateRoutineItem}
+        onLoadPresetRoutine={setRoutine}
+      />
+
+      {/* Unified Collapsible Bottom Control Dock (Zero backdrop-filter over WebGL) */}
+      <div
+        className={`fixed bottom-4 z-20 flex flex-col items-center transition-all duration-200 ${
+          drawerOpen
+            ? 'left-1/2 -translate-x-1/2 lg:left-[calc((100vw-372px)/2)]'
+            : 'left-1/2 -translate-x-1/2'
+        } ${drawerOpen ? 'hidden lg:flex' : 'flex'}`}
+        style={{
+          transform: dockCollapsed
+            ? 'translate(-50%, calc(100% - 34px))'
+            : 'translate(-50%, 0)',
+          maxWidth: 'min(920px, 94vw)',
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => setDockCollapsed((v) => !v)}
+          className="mb-1.5 flex items-center gap-1 rounded-t-lg border border-b-0 border-white/10 bg-[#14171b]/92 px-3 py-1 text-[11px] font-medium text-[#b5bec8] transition-colors hover:text-white"
+        >
+          {dockCollapsed ? (
+            <>
+              <ChevronUp className="h-3.5 w-3.5" />
+              Show Controls
+            </>
+          ) : (
+            <>
+              <ChevronDown className="h-3.5 w-3.5" />
+              Hide Controls
+            </>
+          )}
+        </button>
+
+        <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-white/12 bg-[#14171b]/94 px-3 py-2 shadow-2xl">
+          {/* Active Exercise Playback Controls */}
+          {activeExercise && (
+            <>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScrubPhase(null);
+                    setIsPlaying((p) => !p);
+                  }}
+                  aria-label={isPlaying ? 'Pause animation' : 'Play animation'}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#c8ff00] text-[#111315] transition-colors hover:bg-[#d6ff40]"
+                >
+                  {isPlaying ? (
+                    <Pause className="h-3.5 w-3.5 fill-current" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStopExercise}
+                  aria-label="Stop exercise demo"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/8 text-[#c7cfd8] transition-colors hover:bg-white/16 hover:text-white"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                </button>
+              </div>
+
+              {/* Rep Scrubber */}
+              <div className="flex items-center gap-2 px-1">
+                <span className="font-mono text-[11px] tabular-nums text-[#8b96a3]">
+                  Rep
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={scrubPhase !== null ? scrubPhase : phase}
+                  onMouseDown={() => setIsPlaying(false)}
+                  onTouchStart={() => setIsPlaying(false)}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    setPhase(val);
+                    setScrubPhase(val);
+                  }}
+                  onMouseUp={() => setScrubPhase(null)}
+                  onTouchEnd={() => setScrubPhase(null)}
+                  className="vf-slider w-24 sm:w-32"
+                  aria-label="Scrub exercise repetition phase"
+                />
+              </div>
+
+              {/* Speed Switch */}
+              <div className="flex items-center rounded-lg bg-white/6 p-0.5 text-[11px]">
+                {[0.5, 1, 1.5].map((spd) => (
+                  <button
+                    key={spd}
+                    type="button"
+                    onClick={() => setSpeed(spd)}
+                    className={`rounded-md px-2 py-1 font-mono tabular-nums transition-colors ${
+                      speed === spd
+                        ? 'bg-white/18 font-semibold text-[#c8ff00]'
+                        : 'text-[#9aa5b1] hover:text-white'
+                    }`}
+                  >
+                    {spd}×
+                  </button>
+                ))}
+              </div>
+
+              <div className="h-5 w-px bg-white/12" />
+            </>
+          )}
+
+          {/* Camera View Presets */}
+          <div className="flex items-center rounded-lg bg-white/6 p-0.5 text-xs">
+            {(['hero', 'front', 'back', 'side'] as const).map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => applyCameraPreset(preset)}
+                className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 transition-colors ${
+                  cameraPreset === preset && !activeExercise
+                    ? 'bg-white/18 font-medium text-white'
+                    : 'text-[#9aa5b1] hover:text-white'
+                }`}
+              >
+                {CAMERA_PRESETS[preset].label}
+              </button>
+            ))}
+          </div>
+
+          {/* Stance Preset (Flex vs Neutral) when not in an active exercise */}
+          {!activeExercise && (
+            <>
+              <div className="h-5 w-px bg-white/12" />
+              <div className="flex items-center rounded-lg bg-white/6 p-0.5 text-xs">
+                {(['flex', 'neutral'] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setStance(s)}
+                    className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 capitalize transition-colors ${
+                      stance === s
+                        ? 'bg-[#c8ff00] font-medium text-[#111315]'
+                        : 'text-[#9aa5b1] hover:text-white'
+                    }`}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="h-5 w-px bg-white/12" />
+
+          {/* Studio Backdrop Mood Toggle */}
+          <div className="flex items-center rounded-lg bg-white/6 p-0.5 text-xs">
+            {(['studio', 'obsidian'] as const).map((theme) => (
+              <button
+                key={theme}
+                type="button"
+                onClick={() => setStudioTheme(theme)}
+                className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 capitalize transition-colors ${
+                  studioTheme === theme
+                    ? 'bg-white/18 font-medium text-white'
+                    : 'text-[#9aa5b1] hover:text-white'
+                }`}
+              >
+                {theme}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
