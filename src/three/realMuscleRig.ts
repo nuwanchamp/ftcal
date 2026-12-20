@@ -9,6 +9,12 @@ import {
   generateAnatomicalFiberUVs,
   splitGeometryIntoSubHeads,
 } from './muscleDetail';
+import {
+  ellipsoidSdf,
+  ShellRegion,
+  taperedCapsuleSdf,
+  type ShellRegionOptions,
+} from './extremityShells';
 
 export interface HumanoidJoints {
   root: THREE.Object3D;
@@ -66,6 +72,7 @@ export const FIGURE_PALETTE = {
     head: 0xb0b1b3,
     tendon: 0xeeeeec,
     core: 0x9c9ea1,
+    extremity: 0x9e9fa1,
   },
   obsidian: {
     muscle: 0x3d444d,
@@ -73,6 +80,7 @@ export const FIGURE_PALETTE = {
     head: 0x20242a,
     tendon: 0x737a72,
     core: 0x181b1f,
+    extremity: 0x2c3137,
   },
 } as const;
 
@@ -609,7 +617,7 @@ function computeVertexWeights(
   if (
     meshName.includes('-hand') ||
     meshName === 'palmar-interossei' ||
-    (/pollicis/.test(meshName) && !/longus/.test(meshName))
+    (/pollicis/.test(meshName) && !/longus/.test(meshName) && !/^extensor-/.test(meshName))
   ) {
     set1(wr);
     return;
@@ -637,10 +645,10 @@ function computeVertexWeights(
     return;
   }
 
-  // Forearms -> elbowL/R fading slightly to wrist near hand
+  // Forearms -> elbow, handing over fully to the wrist so finger tendons move with the hand
   if (cls === 'forearms') {
-    if (y < 0.35) {
-      set2(el, wr, smoothstep(0.35, -0.05, y) * 0.7);
+    if (y < 0.24) {
+      set2(el, wr, smoothstep(0.24, 0.04, y));
     } else if (y > 1.05) {
       set2(sh, el, smoothstep(1.38, 0.98, y));
     } else {
@@ -737,7 +745,8 @@ function computeVertexWeights(
   // Calves & Achilles tendon
   if (cls === 'calves' || cls === 'tendon') {
     if (y < -2.72) {
-      set2(kn, ak, smoothstep(-2.68, -3.12, y) * 0.8);
+      // Fully on the ankle below the joint so toe tendons stay inside the foot shell
+      set2(kn, ak, smoothstep(-2.78, -3.04, y));
     } else if (y > -1.48) {
       set2(hp, kn, smoothstep(-1.32, -1.58, y));
     } else {
@@ -769,6 +778,68 @@ function computeVertexWeights(
   } else {
     set1(ak);
   }
+}
+
+/**
+ * Hand & foot shell regions in muscles.glb space (left side = +x, mirrored for the right).
+ * Fingers/toes get tubes around their tendons; palm, wrist, midfoot and ankle get
+ * per-slice hull fills (inset under the muscles above the wrist/ankle).
+ */
+function createExtremityShellRegions(): Array<{ region: ShellRegion; weightCls: MuscleId }> {
+  const out: Array<{ region: ShellRegion; weightCls: MuscleId }> = [];
+  const FINGER_R = 0.021;
+  const TOE_R = 0.022;
+  for (const side of [1, -1] as const) {
+    const xLo = (a: number, b: number) => (side > 0 ? a : -b);
+    const xHi = (a: number, b: number) => (side > 0 ? b : -a);
+
+    const hand: ShellRegionOptions = {
+      min: new THREE.Vector3(xLo(0.8, 1.4), -0.68, -0.22),
+      max: new THREE.Vector3(xHi(0.8, 1.4), 0.62, 0.42),
+      voxel: 0.0072,
+      blurPasses: 3,
+      // Full tubes below the wrist, fading out across the distal forearm
+      radius: (_x, y) => FINGER_R * (1 - smoothstep(0.04, 0.14, y)),
+      fills: [
+        {
+          axis: 1,
+          // Wrist/forearm core keeps going under the muscle bellies so its end stays hidden
+          weight: (y) => 1 - smoothstep(0.42, 0.56, y),
+          offset: (y) => THREE.MathUtils.lerp(FINGER_R, -0.014, smoothstep(0.04, 0.16, y)),
+          linkRadius: 0.028,
+        },
+      ],
+    };
+    out.push({ region: new ShellRegion(hand), weightCls: 'forearms' });
+
+    const foot: ShellRegionOptions = {
+      min: new THREE.Vector3(xLo(0.1, 0.64), -3.36, -0.44),
+      max: new THREE.Vector3(xHi(0.1, 0.64), -2.3, 0.58),
+      voxel: 0.008,
+      // Thin at the back of the heel so the smooth calcaneus pad (not the flat Achilles) shapes it
+      radius: (_x, y, z) =>
+        TOE_R * (1 - smoothstep(-3.04, -2.86, y)) * THREE.MathUtils.lerp(0.35, 1, smoothstep(-0.26, -0.14, z)),
+      fills: [
+        {
+          // Foot body: slices across the length of the foot (toes stay separate);
+          // hands the back of the heel over to the calcaneus pad below
+          axis: 2,
+          weight: (z) => smoothstep(-0.34, -0.18, z),
+          offset: () => TOE_R,
+          filter: (_x, y) => y < -2.98,
+          linkRadius: 0.026,
+        },
+      ],
+      solids: [
+        // Heel (calcaneus + fat pad), placed from the Achilles insertion and plantar muscle origins
+        ellipsoidSdf(side * 0.29, -3.19, -0.255, 0.076, 0.09, 0.105),
+        // Ankle & distal shin core along the measured leg axis, inset under the tendons
+        taperedCapsuleSdf([side * 0.3, -3.06, -0.12], [side * 0.33, -2.45, -0.18], 0.08, 0.06),
+      ],
+    };
+    out.push({ region: new ShellRegion(foot), weightCls: 'calves' });
+  }
+  return out;
 }
 
 /**
@@ -1037,6 +1108,13 @@ export async function loadRealMuscleHumanoid(
     return new THREE.Float32BufferAttribute(out, 3);
   };
 
+  // Solid skin shells for hands & feet, grown from the real tendons/intrinsic muscles
+  const shellRegions = createExtremityShellRegions();
+  const regionBoxes = shellRegions.map(
+    ({ region }) => new THREE.Box3(region.opts.min, region.opts.max),
+  );
+  const geoBox = new THREE.Box3();
+
   for (const src of srcMeshes) {
     const rawName = src.name || src.parent?.name || '';
     const normName = rawName.toLowerCase();
@@ -1061,6 +1139,11 @@ export async function loadRealMuscleHumanoid(
       baseGeo.setAttribute('normal', deinterleaveVec3(baseGeo.attributes.normal));
     }
     baseGeo.applyMatrix4(src.matrixWorld);
+
+    geoBox.setFromBufferAttribute(baseGeo.attributes.position as THREE.BufferAttribute);
+    shellRegions.forEach(({ region }, i) => {
+      if (geoBox.intersectsBox(regionBoxes[i])) region.addGeometry(baseGeo);
+    });
 
     if (normName === 'rectus-abdominis') {
       tuckRectusUnderPecs(baseGeo);
@@ -1233,23 +1316,31 @@ export async function loadRealMuscleHumanoid(
     tmpW[1] = 0;
   });
 
-  // Sleek obsidian foot cores inside the bare tendon networks so feet look solid & athletic
-  for (const side of [1, -1] as const) {
-    const footBone = side > 0 ? BONE_IDX.ankleL : BONE_IDX.ankleR;
-    const footGeo = new THREE.CapsuleGeometry(0.125, 0.42, 8, 16);
-    footGeo.rotateX(Math.PI / 2);
-    footGeo.scale(0.95, 0.56, 1.08);
-    footGeo.translate(side * 0.365, -3.205, 0.11);
-    addSkinnedCore(
-      footGeo,
-      () => {
-        tmpIdx[0] = footBone;
-        tmpIdx[1] = 0;
-        tmpW[0] = 1;
-        tmpW[1] = 0;
-      },
-      true,
-    );
+  // Hand & foot skin shells (skinned exactly like the tendons they enclose)
+  const extremityMat = trackMat(
+    new THREE.MeshPhysicalMaterial({
+      color: FIGURE_PALETTE.studio.extremity,
+      roughness: 0.62,
+      metalness: 0.0,
+      clearcoat: 0.1,
+      clearcoatRoughness: 0.5,
+      sheen: 0.15,
+      sheenRoughness: 0.7,
+      sheenColor: new THREE.Color(0xffffff),
+    }),
+  );
+  for (const { region, weightCls } of shellRegions) {
+    const shellGeo = region.build();
+    if (!shellGeo) continue;
+    disposableGeos.push(shellGeo);
+    applySkinAttributes(shellGeo, 'extremity-shell', weightCls);
+    const shell = new THREE.SkinnedMesh(shellGeo, extremityMat);
+    shell.name = 'extremity-shell';
+    shell.castShadow = true;
+    shell.receiveShadow = true;
+    shell.frustumCulled = false;
+    shell.bind(skeleton, restBindMatrix);
+    skinnedGroup.add(shell);
   }
 
   // World anchor points attached directly to bones for floating labels & neon point light
@@ -1338,6 +1429,7 @@ export async function loadRealMuscleHumanoid(
       headShellMat.color.setHex(pal.head);
       tendonMat.color.setHex(pal.tendon);
       innerCoreMat.color.setHex(pal.core);
+      extremityMat.color.setHex(pal.extremity);
     },
     dispose: () => {
       disposableGeos.forEach((g) => g.dispose());
