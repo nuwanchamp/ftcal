@@ -779,7 +779,7 @@ export async function loadRealMuscleHumanoid(
   maxAnisotropy = 4,
 ): Promise<RealHumanoidRig> {
   const loader = new GLTFLoader();
-  const gltf = await loader.loadAsync('/models/muscles.glb');
+  const gltf = await loader.loadAsync(`${import.meta.env.BASE_URL}models/muscles.glb`);
 
   // Seamless 512×512 anatomical striated muscle fascicle PBR map suite
   const fiberMaps = createMuscleFiberPBRMaps(maxAnisotropy);
