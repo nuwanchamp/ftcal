@@ -772,14 +772,31 @@ function computeVertexWeights(
 }
 
 /**
+ * Loads muscles.glb. Hosts that cannot serve .glb files can ship it as base64 text
+ * (`*.b64.txt`) via VITE_MUSCLE_MODEL_PATH; it is decoded and parsed in memory, so no
+ * data: URL fetch is needed (strict content security policies block those).
+ */
+async function loadMuscleModel() {
+  const loader = new GLTFLoader();
+  const path = (import.meta.env.VITE_MUSCLE_MODEL_PATH as string | undefined) ?? 'models/muscles.glb';
+  const url = `${import.meta.env.BASE_URL}${path}`;
+  if (!path.endsWith('.b64.txt')) return loader.loadAsync(url);
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch ${url}: ${res.status}`);
+  const bin = atob((await res.text()).trim());
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return loader.parseAsync(bytes.buffer, '');
+}
+
+/**
  * Loads the real MIT-licensed 177-muscle sculpted human body from `/models/muscles.glb`
  * and binds every muscle mesh cleanly to our articulated 18-bone THREE.Skeleton!
  */
 export async function loadRealMuscleHumanoid(
   maxAnisotropy = 4,
 ): Promise<RealHumanoidRig> {
-  const loader = new GLTFLoader();
-  const gltf = await loader.loadAsync(`${import.meta.env.BASE_URL}models/muscles.glb`);
+  const gltf = await loadMuscleModel();
 
   // Seamless 512×512 anatomical striated muscle fascicle PBR map suite
   const fiberMaps = createMuscleFiberPBRMaps(maxAnisotropy);
