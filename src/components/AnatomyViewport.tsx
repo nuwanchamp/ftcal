@@ -62,17 +62,15 @@ const _pointer = new THREE.Vector2();
 const _colorTarget = new THREE.Color();
 const _emissiveTarget = new THREE.Color();
 
-const _baseColor = new THREE.Color(0x3d444d);
-const _siblingColor = new THREE.Color(0x526137);
-const _hoverColor = new THREE.Color(0x8bc41d);
-const _secondaryColor = new THREE.Color(0x7cb020);
-const _primaryColor = new THREE.Color(0xc9ff1a);
+// Anatomy-atlas highlight palette: deep crimson primary, softer reds for secondary/hover/siblings
+const _siblingColor = new THREE.Color(0xdd968c);
+const _hoverColor = new THREE.Color(0xd0372b);
+const _secondaryColor = new THREE.Color(0xd2584a);
+const _primaryColor = new THREE.Color(0xb3130c);
 
 const _blackEm = new THREE.Color(0x000000);
-const _siblingEm = new THREE.Color(0x283607);
-const _hoverEm = new THREE.Color(0x578709);
-const _secondaryEm = new THREE.Color(0x4c730a);
-const _primaryEm = new THREE.Color(0x88cc00);
+const _primaryEm = new THREE.Color(0x6e0905);
+const _secondaryEm = new THREE.Color(0x4a0a06);
 
 const ALL_SUB_MUSCLE_IDS = Object.keys(SUB_MUSCLES) as SubMuscleId[];
 
@@ -183,8 +181,8 @@ export function AnatomyViewport({
       powerPreference: 'high-performance',
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.04;
+    renderer.toneMapping = THREE.NeutralToneMapping;
+    renderer.toneMappingExposure = 0.92;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -209,12 +207,13 @@ export function AnatomyViewport({
     const textures = createAnatomyTextures(maxAniso);
 
     scene.background = textures.studioBackdropStudio;
-    scene.fog = new THREE.Fog(0x52575d, 7, 17);
+    scene.fog = new THREE.Fog(0xf1f1f1, 8, 18);
 
     // Studio Environment Reflection
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
     scene.environment = envTarget.texture;
+    scene.environmentIntensity = 0.32;
     pmremGenerator.dispose();
 
     const camera = new THREE.PerspectiveCamera(
@@ -242,10 +241,10 @@ export function AnatomyViewport({
     controls.addEventListener('start', cancelTransition);
 
     // Sculptural 3-Point Studio Lighting Rig + Strong Dual Rim Highlights
-    const hemiLight = new THREE.HemisphereLight(0xd9e4f0, 0x181b1f, 0.78);
+    const hemiLight = new THREE.HemisphereLight(0xffffff, 0x6f7174, 0.6);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfff5e6, 2.25);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 2.1);
     keyLight.position.set(3.2, 5.2, 3.8);
     keyLight.castShadow = !isSoftwareGl;
     keyLight.shadow.mapSize.set(1024, 1024);
@@ -259,27 +258,27 @@ export function AnatomyViewport({
     keyLight.shadow.normalBias = 0.02;
     scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0xb8cbe2, 0.82);
+    const fillLight = new THREE.DirectionalLight(0xffffff, 0.55);
     fillLight.position.set(-3.8, 2.6, 2.4);
     scene.add(fillLight);
 
-    const rimLightL = new THREE.DirectionalLight(0xf6fafd, 2.15);
+    const rimLightL = new THREE.DirectionalLight(0xffffff, 0.75);
     rimLightL.position.set(-2.5, 3.8, -3.2);
     scene.add(rimLightL);
 
-    const rimLightR = new THREE.DirectionalLight(0xf2f6fb, 1.85);
+    const rimLightR = new THREE.DirectionalLight(0xffffff, 0.6);
     rimLightR.position.set(2.5, 3.4, -3.0);
     scene.add(rimLightR);
 
-    // Localized neon lime bounce light near selected muscle
-    const accentLight = new THREE.PointLight(0xb8ff00, 0, 1.45, 2);
+    // Localized warm red bounce light near selected muscle
+    const accentLight = new THREE.PointLight(0xff3a2a, 0, 1.2, 2);
     scene.add(accentLight);
 
     // === Studio Floor & Grounding ===
     const floorGeo = new THREE.CircleGeometry(10, 64);
     const floorMat = new THREE.MeshStandardMaterial({
-      color: 0x454a50,
-      roughness: 0.78,
+      color: 0xe9e9e9,
+      roughness: 0.9,
       metalness: 0.08,
     });
     const floor = new THREE.Mesh(floorGeo, floorMat);
@@ -289,9 +288,9 @@ export function AnatomyViewport({
 
     const ringGeo = new THREE.RingGeometry(0.92, 0.934, 72);
     const ringMat = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
+      color: 0x9a9a9a,
       transparent: true,
-      opacity: 0.14,
+      opacity: 0.22,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -2,
@@ -307,7 +306,7 @@ export function AnatomyViewport({
       map: textures.contactShadowMap,
       transparent: true,
       depthWrite: false,
-      opacity: 0.68,
+      opacity: 0.42,
     });
     const shadowPlane = new THREE.Mesh(shadowPlaneGeo, shadowPlaneMat);
     shadowPlane.rotation.x = -Math.PI / 2;
@@ -320,6 +319,7 @@ export function AnatomyViewport({
     // Async load real 177-muscle sculpted human rig from local /models/muscles.glb
     let disposed = false;
     let rig: RealHumanoidRig | null = null;
+    let appliedPaletteTheme: StudioTheme | null = null;
 
     loadRealMuscleHumanoid(maxAniso)
       .then((loadedRig) => {
@@ -328,6 +328,8 @@ export function AnatomyViewport({
           return;
         }
         rig = loadedRig;
+        rig.applyPalette(propsRef.current.studioTheme);
+        appliedPaletteTheme = propsRef.current.studioTheme;
         scene.add(rig.sceneNode);
         // Immediately seat into initial hero stance!
         applyPoseDamped(rig.joints, getStancePose(propsRef.current.stance, 0), 999, 1);
@@ -448,19 +450,29 @@ export function AnatomyViewport({
         appliedTheme = state.studioTheme;
         if (appliedTheme === 'studio') {
           scene.background = textures.studioBackdropStudio;
-          (scene.fog as THREE.Fog).color.setHex(0x52575d);
-          floorMat.color.setHex(0x454a50);
-          hemiLight.intensity = 0.78;
-          keyLight.intensity = 2.25;
-          rimLightL.intensity = 2.15;
-          ringMat.opacity = 0.14;
+          (scene.fog as THREE.Fog).color.setHex(0xf1f1f1);
+          floorMat.color.setHex(0xe9e9e9);
+          hemiLight.color.setHex(0xffffff);
+          hemiLight.groundColor.setHex(0x6f7174);
+          hemiLight.intensity = 0.6;
+          keyLight.intensity = 2.1;
+          rimLightL.intensity = 0.75;
+          rimLightR.intensity = 0.6;
+          scene.environmentIntensity = 0.32;
+          ringMat.color.setHex(0x9a9a9a);
+          ringMat.opacity = 0.22;
         } else {
           scene.background = textures.studioBackdropObsidian;
           (scene.fog as THREE.Fog).color.setHex(0x14171a);
           floorMat.color.setHex(0x1a1d21);
+          hemiLight.color.setHex(0xd9e4f0);
+          hemiLight.groundColor.setHex(0x181b1f);
           hemiLight.intensity = 0.52;
           keyLight.intensity = 1.95;
           rimLightL.intensity = 2.35;
+          rimLightR.intensity = 1.85;
+          scene.environmentIntensity = 1.0;
+          ringMat.color.setHex(0xffffff);
           ringMat.opacity = 0.2;
         }
       }
@@ -473,6 +485,10 @@ export function AnatomyViewport({
       }
 
       // 3. Animate real sculpted skeletal muscle rig!
+      if (rig && appliedPaletteTheme !== state.studioTheme) {
+        appliedPaletteTheme = state.studioTheme;
+        rig.applyPalette(state.studioTheme);
+      }
       if (rig) {
         let targetPose;
         if (state.activeExercise) {
@@ -510,48 +526,45 @@ export function AnatomyViewport({
           !state.activeExercise && state.selectedSubMuscle && state.selectedMuscle
             ? MUSCLE_TO_SUBS[state.selectedMuscle].filter((s) => s !== state.selectedSubMuscle)
             : [];
-        const contractionGlow = 0.44 + targetPose.contraction * 0.24;
+        const contraction = targetPose.contraction;
 
         for (const id of ALL_SUB_MUSCLE_IDS) {
           const mat = rig.muscleMaterials[id];
+          const hl = rig.highlightUniforms[id];
           const isPrimary = primarySet.includes(id);
           const isSecondary = !isPrimary && secondarySet.includes(id);
           const isSibling = !isPrimary && !isSecondary && siblingSet.includes(id);
           const isHovered = state.hoveredSubMuscle === id;
 
-          let targetRough = 0.96;
+          let targetAmt = 0;
           let targetEmInt = 0;
 
           if (isPrimary) {
-            _colorTarget.copy(_primaryColor);
+            _colorTarget.copy(isHovered ? _hoverColor : _primaryColor);
             _emissiveTarget.copy(_primaryEm);
-            targetEmInt = isHovered ? contractionGlow * 1.18 : contractionGlow;
-            targetRough = 0.86;
+            targetAmt = 1;
+            targetEmInt = state.activeExercise ? 0.1 + contraction * 0.35 : 0.08;
           } else if (isSecondary) {
             _colorTarget.copy(_secondaryColor);
             _emissiveTarget.copy(_secondaryEm);
-            targetEmInt = isHovered ? 0.46 : 0.28 + targetPose.contraction * 0.12;
-            targetRough = 0.9;
+            targetAmt = isHovered ? 0.95 : 0.72;
+            targetEmInt = 0.04 + contraction * 0.12;
           } else if (isHovered) {
             _colorTarget.copy(_hoverColor);
-            _emissiveTarget.copy(_hoverEm);
-            targetEmInt = 0.36;
-            targetRough = 0.88;
-          } else if (isSibling) {
-            // Subtle olive cue showing sibling heads belonging to the same parent muscle group
-            _colorTarget.copy(_siblingColor);
-            _emissiveTarget.copy(_siblingEm);
-            targetEmInt = 0.12;
-            targetRough = 0.94;
-          } else {
-            _colorTarget.copy(_baseColor);
             _emissiveTarget.copy(_blackEm);
-            targetEmInt = 0;
-            targetRough = 0.96;
+            targetAmt = 0.78;
+          } else if (isSibling) {
+            // Pale rose cue showing sibling heads belonging to the same parent muscle group
+            _colorTarget.copy(_siblingColor);
+            _emissiveTarget.copy(_blackEm);
+            targetAmt = 0.16;
+          } else {
+            _emissiveTarget.copy(_blackEm);
           }
 
           const k = Math.min(1, delta * 9);
-          mat.color.lerp(_colorTarget, k);
+          if (targetAmt > 0) hl.uHlColor.value.lerp(_colorTarget, k);
+          hl.uHlAmt.value = THREE.MathUtils.damp(hl.uHlAmt.value, targetAmt, 9, delta);
           mat.emissive.lerp(_emissiveTarget, k);
           mat.emissiveIntensity = THREE.MathUtils.damp(
             mat.emissiveIntensity,
@@ -559,7 +572,6 @@ export function AnatomyViewport({
             9,
             delta,
           );
-          mat.roughness = THREE.MathUtils.damp(mat.roughness, targetRough, 8, delta);
         }
 
         // Position localized lime bounce point light near active sub-muscle
@@ -568,7 +580,7 @@ export function AnatomyViewport({
           accentLight.position.copy(_projVec);
           accentLight.intensity = THREE.MathUtils.damp(
             accentLight.intensity,
-            0.42 * (0.7 + targetPose.contraction * 0.5),
+            0.07 * (0.7 + targetPose.contraction * 0.5),
             6,
             delta,
           );
@@ -700,19 +712,19 @@ export function AnatomyViewport({
       >
         <span
           ref={labelTextRef}
-          className="font-display text-sm font-semibold tracking-[0.14em] text-[#f4f6f8] drop-shadow-[0_1px_6px_rgba(0,0,0,0.65)]"
+          className="font-display text-sm font-semibold tracking-[0.14em] text-[#f4f6f8] [text-shadow:0_1px_3px_rgba(0,0,0,0.85),0_0_10px_rgba(0,0,0,0.45)]"
         />
         <span
           ref={labelSubRef}
-          className="text-[11px] text-[#c8ff00]/95 drop-shadow-[0_1px_4px_rgba(0,0,0,0.72)]"
+          className="text-[11px] font-medium text-[#ff6a5c] [text-shadow:0_1px_3px_rgba(0,0,0,0.85)]"
         />
       </div>
 
       {/* Minimal loading overlay while local 177-muscle GLB initializes */}
       {isLoading && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#3f444a]/60">
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#e9e9e9]/60">
           <div className="text-center">
-            <p className="font-display text-sm font-medium tracking-wide text-white">
+            <p className="font-display text-sm font-medium tracking-wide text-[#2a2d31]">
               Loading anatomical figure…
             </p>
           </div>

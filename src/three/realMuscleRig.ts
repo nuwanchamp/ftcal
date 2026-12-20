@@ -46,7 +46,97 @@ export interface RealHumanoidRig {
   muscleMaterials: Record<SubMuscleId, THREE.MeshPhysicalMaterial>;
   /** World anchor Object3Ds per SubMuscleId for projected labels & glow light */
   muscleAnchors: Record<SubMuscleId, THREE.Object3D>;
+  /** Per-material highlight uniforms (red anatomical-atlas tint, fades toward tendon ends) */
+  highlightUniforms: Record<SubMuscleId, MuscleHighlightUniforms>;
+  /** Swap the non-highlighted figure palette between light atlas ivory and dark obsidian */
+  applyPalette: (theme: 'studio' | 'obsidian') => void;
   dispose: () => void;
+}
+
+export interface MuscleHighlightUniforms {
+  uHlColor: { value: THREE.Color };
+  uHlAmt: { value: number };
+}
+
+/** Light medical-atlas palette (matches classic white anatomical renders) */
+export const FIGURE_PALETTE = {
+  studio: {
+    muscle: 0xb4b5b7,
+    deep: 0xa3a4a6,
+    head: 0xb0b1b3,
+    tendon: 0xeeeeec,
+    core: 0x9c9ea1,
+  },
+  obsidian: {
+    muscle: 0x3d444d,
+    deep: 0x252a30,
+    head: 0x20242a,
+    tendon: 0x737a72,
+    core: 0x181b1f,
+  },
+} as const;
+
+/**
+ * Bakes a per-vertex `aBelly` weight (0 at the tendon ends of a muscle, 1 across its
+ * fleshy belly) by projecting every vertex onto the mesh's principal (longest) axis.
+ * Lets the red highlight fade softly into white tendons like an anatomy atlas plate.
+ */
+function bakeMuscleBelly(geo: THREE.BufferGeometry): void {
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const n = pos.count;
+  const out = new Float32Array(n).fill(1);
+  // muscles.glb stores left & right muscles in ONE mesh: analyse each body side on its own
+  const left: number[] = [];
+  const right: number[] = [];
+  for (let i = 0; i < n; i++) (pos.getX(i) >= 0 ? left : right).push(i);
+  bakeBellyForSubset(pos, left, out);
+  bakeBellyForSubset(pos, right, out);
+  geo.setAttribute('aBelly', new THREE.Float32BufferAttribute(out, 1));
+}
+
+function bakeBellyForSubset(
+  pos: THREE.BufferAttribute,
+  ids: number[],
+  out: Float32Array,
+): void {
+  const n = ids.length;
+  if (n < 8) return;
+  let mx = 0, my = 0, mz = 0;
+  for (const i of ids) {
+    mx += pos.getX(i);
+    my += pos.getY(i);
+    mz += pos.getZ(i);
+  }
+  mx /= n; my /= n; mz /= n;
+  let xx = 0, xy = 0, xz = 0, yy = 0, yz = 0, zz = 0;
+  for (const i of ids) {
+    const dx = pos.getX(i) - mx;
+    const dy = pos.getY(i) - my;
+    const dz = pos.getZ(i) - mz;
+    xx += dx * dx; xy += dx * dy; xz += dx * dz;
+    yy += dy * dy; yz += dy * dz; zz += dz * dz;
+  }
+  // Power iteration for the dominant eigenvector (the muscle's long axis)
+  let ax = 0.3, ay = 1, az = 0.2;
+  for (let k = 0; k < 24; k++) {
+    const nx = xx * ax + xy * ay + xz * az;
+    const ny = xy * ax + yy * ay + yz * az;
+    const nz = xz * ax + yz * ay + zz * az;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    ax = nx / len; ay = ny / len; az = nz / len;
+  }
+  let tMin = Infinity, tMax = -Infinity;
+  for (const i of ids) {
+    const t = (pos.getX(i) - mx) * ax + (pos.getY(i) - my) * ay + (pos.getZ(i) - mz) * az;
+    if (t < tMin) tMin = t;
+    if (t > tMax) tMax = t;
+  }
+  const range = Math.max(1e-5, tMax - tMin);
+  for (const i of ids) {
+    const t =
+      ((pos.getX(i) - mx) * ax + (pos.getY(i) - my) * ay + (pos.getZ(i) - mz) * az - tMin) / range;
+    out[i] = smoothstep(0.0, 0.16, t) * (1 - smoothstep(0.84, 1.0, t));
+  }
 }
 
 /** Exact measured scale converting OrganUI muscles.glb units (h=6.586) to 1.80m human height */
@@ -744,7 +834,7 @@ export async function loadRealMuscleHumanoid(
   const restBindMatrix = scaleGroup.matrixWorld.clone();
   const skeleton = new THREE.Skeleton(boneList);
 
-  // Studio-grade dark charcoal obsidian muscle materials matching the reference image!
+  // Light anatomical-atlas ivory muscle materials with a red belly-weighted highlight tint
   const disposableMats: THREE.Material[] = [];
   const disposableGeos: THREE.BufferGeometry[] = [];
   const trackMat = <T extends THREE.Material>(m: T): T => {
@@ -753,67 +843,117 @@ export async function loadRealMuscleHumanoid(
   };
 
   const muscleMaterials = {} as Record<SubMuscleId, THREE.MeshPhysicalMaterial>;
+  const highlightUniforms = {} as Record<SubMuscleId, MuscleHighlightUniforms>;
   for (const id of ALL_SUB_MUSCLE_IDS) {
     const mat = new THREE.MeshPhysicalMaterial({
-      color: 0x3d444d,
+      color: FIGURE_PALETTE.studio.muscle,
       map: fiberMaps.albedoMap,
       normalMap: fiberMaps.normalMap,
-      normalScale: new THREE.Vector2(0.38, 0.38),
+      normalScale: new THREE.Vector2(0.32, 0.32),
       roughnessMap: fiberMaps.roughnessMap,
-      roughness: 0.96, // multiplied by roughnessMap (0.36 ridge -> 0.56 groove)
-      metalness: 0.24,
-      clearcoat: 0.38,
-      clearcoatRoughness: 0.3,
+      roughness: 1.0, // multiplied by roughnessMap -> soft satin plaster finish
+      metalness: 0.0,
+      clearcoat: 0.12,
+      clearcoatRoughness: 0.55,
+      sheen: 0.25,
+      sheenRoughness: 0.8,
+      sheenColor: new THREE.Color(0xffffff),
       vertexColors: true,
       emissive: new THREE.Color(0x000000),
       emissiveMap: fiberMaps.emissiveMaskMap,
       emissiveIntensity: 0,
     });
-    // Gently modulate glowing emissive by baked vertex AO so carved cuts & seams stay crisp and silky
-    mat.onBeforeCompile = (shader) => {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <emissivemap_fragment>',
-        `#include <emissivemap_fragment>
-        #ifdef USE_COLOR
-          totalEmissiveRadiance *= mix(0.56, 1.02, clamp(vColor.r, 0.0, 1.0));
-        #endif`,
-      );
+    const uniforms: MuscleHighlightUniforms = {
+      uHlColor: { value: new THREE.Color(0xc8231b) },
+      uHlAmt: { value: 0 },
     };
-    mat.customProgramCacheKey = () => 'vecta-muscle-ao-emissive-v2';
+    highlightUniforms[id] = uniforms;
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uHlColor = uniforms.uHlColor;
+      shader.uniforms.uHlAmt = uniforms.uHlAmt;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          attribute float aBelly;
+          varying float vBelly;`,
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          vBelly = aBelly;`,
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform vec3 uHlColor;
+          uniform float uHlAmt;
+          varying float vBelly;`,
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+          {
+            // Anatomy-atlas red tint: saturated across the belly, fading into white tendon ends
+            float hl = uHlAmt * mix(0.12, 1.0, vBelly);
+            float ao = 1.0;
+            #ifdef USE_COLOR
+              ao = clamp(vColor.r, 0.0, 1.0);
+            #endif
+            float fiber = 1.0;
+            #ifdef USE_MAP
+              fiber = sampledDiffuseColor.r;
+            #endif
+            vec3 tinted = uHlColor * ao * mix(0.86, 1.06, fiber);
+            diffuseColor.rgb = mix(diffuseColor.rgb, tinted, clamp(hl, 0.0, 1.0));
+          }`,
+        )
+        .replace(
+          '#include <emissivemap_fragment>',
+          `#include <emissivemap_fragment>
+          #ifdef USE_COLOR
+            totalEmissiveRadiance *= mix(0.56, 1.02, clamp(vColor.r, 0.0, 1.0));
+          #endif
+          totalEmissiveRadiance *= mix(0.2, 1.0, vBelly);`,
+        );
+    };
+    mat.customProgramCacheKey = () => 'vecta-muscle-atlas-hl-v3';
     muscleMaterials[id] = trackMat(mat);
   }
 
   const headShellMat = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: 0x20242a,
-      roughness: 0.36,
-      metalness: 0.2,
-      clearcoat: 0.48,
-      clearcoatRoughness: 0.22,
+      color: FIGURE_PALETTE.studio.head,
+      map: fiberMaps.albedoMap,
+      roughness: 0.62,
+      metalness: 0.0,
+      clearcoat: 0.12,
+      clearcoatRoughness: 0.5,
     }),
   );
 
   const tendonMat = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: 0x737a72, // cool silver-olive fascia/tendon matching Achilles & thoracolumbar landmarks
-      roughness: 0.44,
-      metalness: 0.18,
-      clearcoat: 0.3,
-      clearcoatRoughness: 0.28,
+      color: FIGURE_PALETTE.studio.tendon, // pearly white fascia/tendon (Achilles, patellar, thoracolumbar)
+      roughness: 0.38,
+      metalness: 0.0,
+      clearcoat: 0.35,
+      clearcoatRoughness: 0.3,
     }),
   );
 
   const deepMat = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: 0x252a30,
+      color: FIGURE_PALETTE.studio.deep,
       map: fiberMaps.albedoMap,
       normalMap: fiberMaps.normalMap,
       normalScale: new THREE.Vector2(0.26, 0.26),
       roughnessMap: fiberMaps.roughnessMap,
       roughness: 1.0,
-      metalness: 0.16,
-      clearcoat: 0.24,
-      clearcoatRoughness: 0.34,
+      metalness: 0.0,
+      clearcoat: 0.1,
+      clearcoatRoughness: 0.5,
       vertexColors: true,
     }),
   );
@@ -953,6 +1093,7 @@ export async function loadRealMuscleHumanoid(
 
       for (const { id: headId, geo: subGeo } of headGeos) {
         disposableGeos.push(subGeo);
+        bakeMuscleBelly(subGeo);
 
         const skinned = new THREE.SkinnedMesh(subGeo, muscleMaterials[headId]);
         skinned.name = `${rawName}:${headId}`;
@@ -971,6 +1112,7 @@ export async function loadRealMuscleHumanoid(
     }
 
     disposableGeos.push(baseGeo);
+    if (!isZone) bakeMuscleBelly(baseGeo);
     const mat =
       subCls === 'headShell'
         ? headShellMat
@@ -1021,11 +1163,11 @@ export async function loadRealMuscleHumanoid(
   // Sculpted obsidian inner torso core + sternum filler + solid foot shells so no holes or skeletal gaps show!
   const innerCoreMat = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: 0x181b1f,
-      roughness: 0.56,
-      metalness: 0.16,
-      clearcoat: 0.25,
-      clearcoatRoughness: 0.34,
+      color: FIGURE_PALETTE.studio.core,
+      roughness: 0.7,
+      metalness: 0.0,
+      clearcoat: 0.1,
+      clearcoatRoughness: 0.5,
     }),
   );
 
@@ -1171,6 +1313,15 @@ export async function loadRealMuscleHumanoid(
     selectableMeshes,
     muscleMaterials,
     muscleAnchors,
+    highlightUniforms,
+    applyPalette: (theme) => {
+      const pal = FIGURE_PALETTE[theme];
+      for (const id of ALL_SUB_MUSCLE_IDS) muscleMaterials[id].color.setHex(pal.muscle);
+      deepMat.color.setHex(pal.deep);
+      headShellMat.color.setHex(pal.head);
+      tendonMat.color.setHex(pal.tendon);
+      innerCoreMat.color.setHex(pal.core);
+    },
     dispose: () => {
       disposableGeos.forEach((g) => g.dispose());
       disposableMats.forEach((m) => m.dispose());
