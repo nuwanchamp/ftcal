@@ -535,9 +535,11 @@ export function evaluateExercisePose(
     case 'glute_bridge': {
       const up = r;
       p.rootPos = [0, lerp(-0.82, -0.62, up), -0.06];
-      p.hips = [lerp(-Math.PI / 2, -Math.PI / 2 + 0.45, up), 0, 0];
-      p.abdomen = [lerp(0.08, -0.12, up), 0, 0];
-      p.chest = [lerp(0.04, -0.22, up), 0, 0];
+      // Hips rise while the shoulder blades and head stay on the mat
+      p.hips = [lerp(-Math.PI / 2, -Math.PI / 2 - 0.45, up), 0, 0];
+      p.abdomen = [lerp(0.08, 0.04, up), 0, 0];
+      p.chest = [lerp(0.04, 0.16, up), 0, 0];
+      p.neck = [lerp(0, 0.22, up), 0, 0];
       p.shoulderL = [0.22, 0, 0.28];
       p.shoulderR = [0.22, 0, -0.28];
       // Knees bent planted on mat

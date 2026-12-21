@@ -9,6 +9,7 @@ import {
   generateAnatomicalFiberUVs,
   splitGeometryIntoSubHeads,
 } from './muscleDetail';
+import { extremePointsCollector, type ContactProbes } from './groundContact';
 import {
   ellipsoidSdf,
   ShellRegion,
@@ -54,6 +55,8 @@ export interface RealHumanoidRig {
   muscleAnchors: Record<SubMuscleId, THREE.Object3D>;
   /** Per-material highlight uniforms (red anatomical-atlas tint, fades toward tendon ends) */
   highlightUniforms: Record<SubMuscleId, MuscleHighlightUniforms>;
+  /** Bone-local extreme points of the geometry each bone drives (for floor contact) */
+  contactProbes: ContactProbes;
   /** Swap the non-highlighted figure palette between light atlas ivory and dark obsidian */
   applyPalette: (theme: 'studio' | 'obsidian') => void;
   dispose: () => void;
@@ -1343,6 +1346,30 @@ export async function loadRealMuscleHumanoid(
     skinnedGroup.add(shell);
   }
 
+  // Floor-contact probes: extremes of the rest geometry each bone (mostly) drives, in bone space
+  const probeCollectors = BONE_NAMES.map(() => extremePointsCollector(48));
+  skinnedGroup.children.forEach((child) => {
+    const mesh = child as THREE.SkinnedMesh;
+    if (!mesh.isSkinnedMesh) return;
+    const p = mesh.geometry.attributes.position as THREE.BufferAttribute;
+    const si = mesh.geometry.attributes.skinIndex as THREE.BufferAttribute;
+    const sw = mesh.geometry.attributes.skinWeight as THREE.BufferAttribute;
+    for (let i = 0; i < p.count; i += 2) {
+      let bone = -1;
+      for (let k = 0; k < 4; k++) {
+        if (sw.getComponent(i, k) >= 0.6) bone = si.getComponent(i, k);
+      }
+      if (bone < 0) continue;
+      const rest = BONE_WORLD_GLB[BONE_NAMES[bone]];
+      probeCollectors[bone].add(p.getX(i) - rest.x, p.getY(i) - rest.y, p.getZ(i) - rest.z);
+    }
+  });
+  const contactProbes: ContactProbes = {};
+  BONE_NAMES.forEach((name, i) => {
+    const pts = probeCollectors[i].result();
+    if (pts) contactProbes[name] = pts;
+  });
+
   // World anchor points attached directly to bones for floating labels & neon point light
   const muscleAnchors = {} as Record<SubMuscleId, THREE.Object3D>;
   const addAnchor = (bone: BoneKey, id: SubMuscleId, localGlb: [number, number, number]) => {
@@ -1422,6 +1449,7 @@ export async function loadRealMuscleHumanoid(
     muscleMaterials,
     muscleAnchors,
     highlightUniforms,
+    contactProbes,
     applyPalette: (theme) => {
       const pal = FIGURE_PALETTE[theme];
       for (const id of ALL_SUB_MUSCLE_IDS) muscleMaterials[id].color.setHex(pal.muscle);

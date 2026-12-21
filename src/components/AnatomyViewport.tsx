@@ -16,7 +16,8 @@ import type {
   StudioTheme,
   SubMuscleId,
 } from '../types/anatomy';
-import { buildEquipmentRig } from '../three/equipment';
+import { buildEquipmentRig, MAT_TOP } from '../three/equipment';
+import { GroundContactSolver, supportFor } from '../three/groundContact';
 import {
   applyPoseDamped,
   evaluateExercisePose,
@@ -319,6 +320,7 @@ export function AnatomyViewport({
     // Async load real 177-muscle sculpted human rig from local /models/muscles.glb
     let disposed = false;
     let rig: RealHumanoidRig | null = null;
+    let ground: GroundContactSolver | null = null;
     let appliedPaletteTheme: StudioTheme | null = null;
 
     loadRealMuscleHumanoid(maxAniso)
@@ -328,6 +330,7 @@ export function AnatomyViewport({
           return;
         }
         rig = loadedRig;
+        ground = new GroundContactSolver(rig.joints, rig.contactProbes);
         rig.applyPalette(propsRef.current.studioTheme);
         appliedPaletteTheme = propsRef.current.studioTheme;
         scene.add(rig.sceneNode);
@@ -415,6 +418,10 @@ export function AnatomyViewport({
     let lastPhaseEmit = 0;
     let appliedTheme: StudioTheme = propsRef.current.studioTheme;
     let appliedEquipment = '';
+    // Floor support of the current exercise, faded in over a short blend when it changes
+    // (the blend also re-seats pinned hands / feet)
+    let appliedSupportFor: string | undefined;
+    let supportBlend = 1;
 
     const afterDraw = (cb: () => void) => {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -483,6 +490,15 @@ export function AnatomyViewport({
         appliedEquipment = desiredEq;
         equipment.setActive(desiredEq);
       }
+      const support = supportFor(state.activeExercise?.animationId ?? null);
+      const supportKey = state.activeExercise?.id ?? '';
+      if (supportKey !== appliedSupportFor) {
+        // Blend only between poses (not on the first frame after loading)
+        supportBlend = appliedSupportFor === undefined ? 1 : 0;
+        appliedSupportFor = supportKey;
+        equipment.setProp(support?.prop ?? null);
+      }
+      supportBlend = Math.min(1, supportBlend + delta / 0.5);
 
       // 3. Animate real sculpted skeletal muscle rig!
       if (rig && appliedPaletteTheme !== state.studioTheme) {
@@ -507,8 +523,21 @@ export function AnatomyViewport({
           targetPose = getStancePose(state.stance, elapsedSec);
         }
 
+        // Undo last frame's floor contact first: damping continues from the authored pose
+        ground?.restore();
         applyPoseDamped(rig.joints, targetPose, state.activeExercise ? 11 : 7, delta);
         rig.root.updateMatrixWorld(true);
+
+        // Rest hands / feet on the floor or mat: no sinking in, no hovering above it
+        if (ground) {
+          const floorY = desiredEq === 'floor' ? MAT_TOP : 0;
+          const animating = state.activeExercise && state.scrubPhase === null && state.isPlaying;
+          ground.apply(floorY, support, {
+            weight: supportBlend * supportBlend * (3 - 2 * supportBlend),
+            pinDt: animating ? delta * state.speed : 0,
+          });
+          rig.root.updateMatrixWorld(true);
+        }
 
         // 4. Update neon lime emissive glow smoothly on every fine-grained sub-muscle head!
         const exSubMap = state.activeExercise
