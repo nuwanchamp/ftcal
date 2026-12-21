@@ -363,6 +363,7 @@ export function AnatomyViewport({
       _pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
       _pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(_pointer, camera);
+      rig.refreshPickBounds();
       const hits = raycaster.intersectObjects(rig.selectableMeshes, false);
       if (hits.length === 0) return null;
       return (hits[0].object.userData.subMuscleId as SubMuscleId | undefined) ?? null;

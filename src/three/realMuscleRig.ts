@@ -78,6 +78,12 @@ export interface RealHumanoidRig {
   joints: HumanoidJoints;
   /** Selectable real skeletal muscle SkinnedMeshes (raycast layer 1) */
   selectableMeshes: THREE.Mesh[];
+  /**
+   * Fits each selectable mesh's bounding sphere to its current pose. three.js computes a
+   * skinned mesh's sphere once and keeps it, so a raycast after the pose changes misses
+   * whatever moved out of it; call this before raycasting
+   */
+  refreshPickBounds: () => void;
   /** Shared PBR materials per fine-grained SubMuscleId */
   muscleMaterials: Record<SubMuscleId, THREE.MeshPhysicalMaterial>;
   /** World anchor Object3Ds per SubMuscleId for projected labels & glow light */
@@ -714,6 +720,8 @@ function forearmT(side: Side, x: number, y: number, z: number): number {
 /** Wrist band: across the end of the forearm muscles, just above the wrist pivot */
 const WRIST_CLIP = -0.012;
 const WRIST_BAND_OFFSET = -0.036;
+/** How much deeper the body core lies under the belly (GLB units) */
+const BELLY_CORE_SINK = 0.04;
 /** How far out from the midline (GLB units) the collarbones are drawn */
 const CLAVICLE_SHOWN = 0.3;
 const WRIST_BAND_HALF = 0.034;
@@ -1639,6 +1647,45 @@ export async function loadRealMuscleHumanoid(
     skinnedGroup.add(skinned);
   }
 
+  // Picking bounds: a few spread-out vertices per mesh stand in for the whole mesh. The sphere
+  // through them, grown by how far any vertex lies from its nearest sample at rest, holds the
+  // posed mesh as long as skinning keeps neighbourhoods roughly rigid (a generous margin covers
+  // the rest)
+  const pickSamples = selectableMeshes.map((mesh) => {
+    const pos = mesh.geometry.attributes.position as THREE.BufferAttribute;
+    const count = pos.count;
+    const minDist = new Float32Array(count).fill(Infinity);
+    const picks: number[] = [];
+    let next = 0;
+    let reach = 0;
+    for (let k = 0; k < Math.min(48, count); k++) {
+      picks.push(next);
+      const px = pos.getX(next);
+      const py = pos.getY(next);
+      const pz = pos.getZ(next);
+      reach = 0;
+      for (let i = 0; i < count; i++) {
+        const d = Math.hypot(pos.getX(i) - px, pos.getY(i) - py, pos.getZ(i) - pz);
+        if (d < minDist[i]) minDist[i] = d;
+        if (minDist[i] > reach) {
+          reach = minDist[i];
+          next = i;
+        }
+      }
+    }
+    return { mesh: mesh as THREE.SkinnedMesh, picks, margin: reach * 1.3 + 0.03 };
+  });
+  const pickPoints: THREE.Vector3[] = Array.from({ length: 48 }, () => new THREE.Vector3());
+  const refreshPickBounds = () => {
+    for (const { mesh, picks, margin } of pickSamples) {
+      const pts = pickPoints.slice(0, picks.length);
+      picks.forEach((i, k) => mesh.getVertexPosition(i, pts[k]));
+      if (!mesh.boundingSphere) mesh.boundingSphere = new THREE.Sphere();
+      mesh.boundingSphere.setFromPoints(pts);
+      mesh.boundingSphere.radius += margin;
+    }
+  };
+
   // Body core: closes the gaps between the separate muscle shells (sacrum, pelvic floor,
   // groin, sternum, linea alba) and bends with the muscles around it
   const innerCoreMat = trackMat(
@@ -1654,6 +1701,24 @@ export async function loadRealMuscleHumanoid(
   );
   const coreGeo = coreRegion.buildCore(BODY_CORE_OPTIONS);
   if (coreGeo) {
+    // The rectus abdominis is a thin sheet, finer than the voxels the core is built on, and the
+    // core comes out just under it; sink the core's front face over the belly so no bend of the
+    // trunk can push it through
+    const cp = coreGeo.attributes.position as THREE.BufferAttribute;
+    const cn = coreGeo.attributes.normal as THREE.BufferAttribute;
+    for (let i = 0; i < cp.count; i++) {
+      const facing = smoothstep(0.15, 0.5, cn.getZ(i));
+      if (facing === 0) continue;
+      const y = cp.getY(i);
+      const sink =
+        BELLY_CORE_SINK *
+        facing *
+        (1 - smoothstep(0.24, 0.36, Math.abs(cp.getX(i)))) *
+        smoothstep(0.05, 0.25, y) *
+        (1 - smoothstep(1.3, 1.5, y));
+      cp.setXYZ(i, cp.getX(i) - cn.getX(i) * sink, y - cn.getY(i) * sink, cp.getZ(i) - cn.getZ(i) * sink);
+    }
+    coreGeo.computeVertexNormals();
     disposableGeos.push(coreGeo);
     muscleWeights.transfer(coreGeo, 10);
     const core = new THREE.SkinnedMesh(coreGeo, innerCoreMat);
@@ -2030,6 +2095,7 @@ export async function loadRealMuscleHumanoid(
     root,
     joints,
     selectableMeshes,
+    refreshPickBounds,
     muscleMaterials,
     muscleAnchors,
     highlightUniforms,
