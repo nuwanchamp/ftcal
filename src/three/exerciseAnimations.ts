@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { ExerciseAnimationId, StancePreset } from '../types/anatomy';
-import type { HumanoidJoints } from './realMuscleRig';
+import type { HandPoser, HumanoidJoints } from './realMuscleRig';
+import { GRIP_FIST, GRIP_FLOOR, GRIP_RELAXED } from './handsFeet';
 
 export interface JointPose {
   rootPos: [number, number, number];
@@ -21,8 +22,29 @@ export interface JointPose {
   kneeR: [number, number, number];
   ankleL: [number, number, number];
   ankleR: [number, number, number];
+  /**
+   * Forearm pronation (rad) from the anatomical palms-forward position: π turns the palm
+   * backwards (palm down on the floor in a push-up, overhand on a bar), π/2 faces it inwards
+   */
+  pronL: number;
+  pronR: number;
+  /** Fingers: 0 = flat, GRIP_RELAXED = relaxed, 1 = wrapped round a bar / fist */
+  gripL: number;
+  gripR: number;
   /** 0 = relaxed / eccentric, 1 = peak muscle contraction intensity */
   contraction: number;
+}
+
+/** Palms down on the floor, fingers forward: pronated forearms, flat fingers */
+function palmsDown(p: JointPose): void {
+  p.pronL = p.pronR = Math.PI;
+  p.gripL = p.gripR = GRIP_FLOOR;
+}
+
+/** Hands round a bar: `pron` π overhand, 0 underhand, π/2 neutral (palms facing in) */
+function gripBar(p: JointPose, pron: number): void {
+  p.pronL = p.pronR = pron;
+  p.gripL = p.gripR = 1;
 }
 
 const zero = (): [number, number, number] => [0, 0, 0];
@@ -47,6 +69,10 @@ function basePose(): JointPose {
     kneeR: zero(),
     ankleL: zero(),
     ankleR: zero(),
+    pronL: 0,
+    pronR: 0,
+    gripL: GRIP_RELAXED,
+    gripR: GRIP_RELAXED,
     contraction: 0.45,
   };
 }
@@ -87,6 +113,7 @@ export function getStancePose(stance: StancePreset, timeSec: number): JointPose 
     p.elbowR = [-0.08, -0.08, -1.56];
     p.wristL = [0.08, -0.22, 0.2];
     p.wristR = [0.08, 0.22, -0.2];
+    p.gripL = p.gripR = GRIP_FIST;
 
     // Subtle grounded athletic stance
     p.hipL = [-0.02, 0.08, 0.04];
@@ -151,8 +178,10 @@ export function evaluateExercisePose(
       p.shoulderR = [lerp(-1.42, -0.45, d), 0, lerp(-armSpread, -elbowFlare, d)];
       p.elbowL = [lerp(-0.1, -1.68, d), 0, 0];
       p.elbowR = [lerp(-0.1, -1.68, d), 0, 0];
-      p.wristL = [lerp(-1.4, -0.95, d), 0, 0];
-      p.wristR = [lerp(-1.4, -0.95, d), 0, 0];
+      // Palms flat on the floor, fingers forward: pronated forearms, wrists extended
+      palmsDown(p);
+      p.wristL = [lerp(1.4, 0.95, d), 0, 0];
+      p.wristR = [lerp(1.4, 0.95, d), 0, 0];
 
       p.hipL = [0.02, 0, 0.04];
       p.hipR = [0.02, 0, -0.04];
@@ -183,8 +212,10 @@ export function evaluateExercisePose(
       p.shoulderR = [lerp(-2.5, -1.15, d), 0, lerp(-0.18, -0.62, d)];
       p.elbowL = [lerp(-0.12, -1.55, d), 0, 0];
       p.elbowR = [lerp(-0.12, -1.55, d), 0, 0];
-      p.wristL = [-1.25, 0, 0];
-      p.wristR = [-1.25, 0, 0];
+      // Arms overhead: the palms already face back, so extending the wrists puts them flat
+      p.wristL = [1.25, 0, 0];
+      p.wristR = [1.25, 0, 0];
+      p.gripL = p.gripR = GRIP_FLOOR;
       p.contraction = 0.3 + d * 0.7;
       return p;
     }
@@ -206,8 +237,9 @@ export function evaluateExercisePose(
       p.shoulderR = [lerp(-2.3, -2.56, d), 0, -0.14];
       p.elbowL = [-0.04, 0, 0];
       p.elbowR = [-0.04, 0, 0];
-      p.wristL = [-1.3, 0, 0];
-      p.wristR = [-1.3, 0, 0];
+      p.wristL = [1.3, 0, 0];
+      p.wristR = [1.3, 0, 0];
+      p.gripL = p.gripR = GRIP_FLOOR;
       p.contraction = 0.25 + d * 0.75;
       return p;
     }
@@ -226,8 +258,9 @@ export function evaluateExercisePose(
       p.shoulderR = [-3.08, 0, -0.05];
       p.elbowL = [-0.02, 0, 0];
       p.elbowR = [-0.02, 0, 0];
-      p.wristL = [-1.45, 0, 0];
-      p.wristR = [-1.45, 0, 0];
+      p.wristL = [1.45, 0, 0];
+      p.wristR = [1.45, 0, 0];
+      p.gripL = p.gripR = GRIP_FLOOR;
 
       p.hipL = [-0.04, 0, 0.02];
       p.hipR = [-0.04, 0, -0.02];
@@ -254,6 +287,8 @@ export function evaluateExercisePose(
       p.shoulderR = [lerp(-3.04, -0.68, pull), isChin ? 0.35 : -0.1, lerp(-spread, isChin ? -0.18 : -0.65, pull)];
       p.elbowL = [lerp(-0.08, -1.92, pull), 0, 0];
       p.elbowR = [lerp(-0.08, -1.92, pull), 0, 0];
+      // Overhand pull-up (palms forward), underhand chin-up (palms facing you)
+      gripBar(p, isChin ? 0 : Math.PI);
 
       // Slight crossed/bent knees at lower end for classic calisthenics pull form
       p.hipL = [lerp(0.06, -0.12, pull), 0, 0.03];
@@ -290,6 +325,7 @@ export function evaluateExercisePose(
       const elbowPeak = Math.sin(smooth * Math.PI) * -1.85;
       p.elbowL = [elbowPeak - 0.08, 0, 0];
       p.elbowR = [elbowPeak - 0.08, 0, 0];
+      gripBar(p, Math.PI);
 
       const tuck = Math.sin(smooth * Math.PI) * 0.32;
       p.hipL = [-tuck, 0, 0.03];
@@ -309,6 +345,7 @@ export function evaluateExercisePose(
       p.shoulderR = [-3.08, 0, -0.22];
       p.elbowL = [-0.04, 0, 0];
       p.elbowR = [-0.04, 0, 0];
+      gripBar(p, Math.PI);
       p.hipL = [0.02, 0, 0.02];
       p.hipR = [0.02, 0, -0.02];
       p.ankleL = [0.35, 0, 0];
@@ -329,6 +366,7 @@ export function evaluateExercisePose(
       p.shoulderR = [-3.06, 0, -0.24];
       p.elbowL = [-0.05, 0, 0];
       p.elbowR = [-0.05, 0, 0];
+      gripBar(p, Math.PI);
 
       p.hipL = [lerp(0.06, -1.78, lift), 0, 0.02];
       p.hipR = [lerp(0.06, -1.78, lift), 0, -0.02];
@@ -351,6 +389,8 @@ export function evaluateExercisePose(
       p.shoulderR = [lerp(-0.1, 0.65, d), 0, -0.24];
       p.elbowL = [lerp(-0.1, -1.62, d), 0, 0];
       p.elbowR = [lerp(-0.1, -1.62, d), 0, 0];
+      // Neutral grip on the rails, palms facing in
+      gripBar(p, Math.PI / 2);
       p.hipL = [lerp(0.08, 0.22, d), 0, 0.02];
       p.hipR = [lerp(0.08, 0.22, d), 0, -0.02];
       p.kneeL = [lerp(0.55, 0.85, d), 0, 0];
@@ -371,6 +411,7 @@ export function evaluateExercisePose(
       p.shoulderR = [-0.04, 0, -0.22];
       p.elbowL = [-0.04, 0, 0];
       p.elbowR = [-0.04, 0, 0];
+      gripBar(p, Math.PI / 2);
       // Legs straight forward horizontal!
       p.hipL = [-1.52 + b * 0.03, 0, 0.02];
       p.hipR = [-1.52 + b * 0.03, 0, -0.02];
@@ -394,6 +435,7 @@ export function evaluateExercisePose(
       p.shoulderR = [lerp(-1.5, -0.2, pull), 0, lerp(-0.18, -0.45, pull)];
       p.elbowL = [lerp(-0.1, -1.65, pull), 0, 0];
       p.elbowR = [lerp(-0.1, -1.65, pull), 0, 0];
+      gripBar(p, Math.PI);
       p.hipL = [0.02, 0, 0.04];
       p.hipR = [0.02, 0, -0.04];
       p.ankleL = [-0.25, 0, 0];
@@ -413,6 +455,7 @@ export function evaluateExercisePose(
       p.shoulderR = [-1.42, 0, -0.05];
       p.elbowL = [-1.45, 0, 0];
       p.elbowR = [-1.45, 0, 0];
+      palmsDown(p);
       p.ankleL = [0.6, 0, 0];
       p.ankleR = [0.6, 0, 0];
       p.contraction = 0.72 + b * 0.24;
@@ -428,8 +471,10 @@ export function evaluateExercisePose(
       p.shoulderR = [-1.25, 0, -0.12];
       p.elbowL = [-0.08, 0, 0];
       p.elbowR = [-0.08, 0, 0];
-      p.wristL = [lerp(-1.4, -0.75, lift), 0, 0];
-      p.wristR = [lerp(-1.4, -0.75, lift), 0, 0];
+      // Palms flat, then up onto the fingertips
+      palmsDown(p);
+      p.wristL = [lerp(1.4, 0.75, lift), 0, 0];
+      p.wristR = [lerp(1.4, 0.75, lift), 0, 0];
       p.hipL = [-0.95, 0, 0.06];
       p.hipR = [-0.95, 0, -0.06];
       p.kneeL = [1.45, 0, 0];
@@ -463,6 +508,7 @@ export function evaluateExercisePose(
       p.neck = [0.22, 0, 0];
       p.shoulderL = [-2.65, 0, 0.12];
       p.shoulderR = [-2.65, 0, -0.12];
+      p.pronL = p.pronR = Math.PI / 2;
       p.hipL = [-0.42 + b * 0.04, 0, 0.02];
       p.hipR = [-0.42 + b * 0.04, 0, -0.02];
       p.ankleL = [0.55, 0, 0];
@@ -505,6 +551,7 @@ export function evaluateExercisePose(
       p.neck = [-0.25, 0, 0];
       p.shoulderL = [lerp(-2.75, -2.95, lift), 0, 0.22];
       p.shoulderR = [lerp(-2.75, -2.95, lift), 0, -0.22];
+      p.pronL = p.pronR = Math.PI;
       p.hipL = [lerp(0, 0.26, lift), 0, 0.05];
       p.hipR = [lerp(0, 0.26, lift), 0, -0.05];
       p.ankleL = [0.45, 0, 0];
@@ -542,6 +589,7 @@ export function evaluateExercisePose(
       p.neck = [lerp(0, 0.22, up), 0, 0];
       p.shoulderL = [0.22, 0, 0.28];
       p.shoulderR = [0.22, 0, -0.28];
+      palmsDown(p);
       // Knees bent planted on mat
       p.hipL = [lerp(-1.25, -0.35, up), 0, 0.08];
       p.hipR = [lerp(-1.25, -0.35, up), 0, -0.08];
@@ -564,6 +612,7 @@ export function evaluateExercisePose(
       p.chest = [-d * 0.08, 0, 0];
       p.shoulderL = [lerp(-0.15, -1.48, d), 0, lerp(0.18, 0.12, d)];
       p.shoulderR = [lerp(-0.15, -1.48, d), 0, lerp(-0.18, -0.12, d)];
+      p.pronL = p.pronR = d * Math.PI * 0.5;
       p.elbowL = [lerp(-0.12, -0.08, d), 0, 0];
       p.elbowR = [lerp(-0.12, -0.08, d), 0, 0];
       p.hipL = [lerp(0, -1.92, d), 0.14, 0.14];
@@ -734,6 +783,7 @@ export function applyPoseDamped(
   target: JointPose,
   lambda: number,
   delta: number,
+  hands?: HandPoser,
 ): void {
   const d = (a: number, b: number) => THREE.MathUtils.damp(a, b, lambda, delta);
 
@@ -764,4 +814,13 @@ export function applyPoseDamped(
   dampRot(joints.kneeR, target.kneeR);
   dampRot(joints.ankleL, target.ankleL);
   dampRot(joints.ankleR, target.ankleR);
+
+  if (hands) {
+    const st = hands.state;
+    st.pronL = d(st.pronL, target.pronL);
+    st.pronR = d(st.pronR, target.pronR);
+    st.gripL = d(st.gripL, target.gripL);
+    st.gripR = d(st.gripR, target.gripR);
+    hands.apply();
+  }
 }

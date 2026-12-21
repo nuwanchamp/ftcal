@@ -330,12 +330,12 @@ export function AnatomyViewport({
           return;
         }
         rig = loadedRig;
-        ground = new GroundContactSolver(rig.joints, rig.contactProbes);
+        ground = new GroundContactSolver(rig.joints, rig.contactProbes, rig.hands.grip);
         rig.applyPalette(propsRef.current.studioTheme);
         appliedPaletteTheme = propsRef.current.studioTheme;
         scene.add(rig.sceneNode);
         // Immediately seat into initial hero stance!
-        applyPoseDamped(rig.joints, getStancePose(propsRef.current.stance, 0), 999, 1);
+        applyPoseDamped(rig.joints, getStancePose(propsRef.current.stance, 0), 999, 1, rig.hands);
         setIsLoading(false);
         if (!isSoftwareGl) {
           try {
@@ -525,7 +525,7 @@ export function AnatomyViewport({
 
         // Undo last frame's floor contact first: damping continues from the authored pose
         ground?.restore();
-        applyPoseDamped(rig.joints, targetPose, state.activeExercise ? 11 : 7, delta);
+        applyPoseDamped(rig.joints, targetPose, state.activeExercise ? 11 : 7, delta, rig.hands);
         rig.root.updateMatrixWorld(true);
 
         // Rest hands / feet on the floor or mat: no sinking in, no hovering above it
@@ -748,6 +748,19 @@ export function AnatomyViewport({
           className="text-[11px] font-medium text-[#ff6a5c] [text-shadow:0_1px_3px_rgba(0,0,0,0.85)]"
         />
       </div>
+
+      {/* Model credit required by the CC BY-SA license (see public/models/ATTRIBUTION.md) */}
+      <p className="pointer-events-none absolute bottom-1 left-1/2 z-0 -translate-x-1/2 whitespace-nowrap text-[10px] text-[#7d848c]">
+        Anatomy adapted from BodyParts3D, © DBCLS,{' '}
+        <a
+          className="pointer-events-auto underline decoration-dotted underline-offset-2 hover:text-[#a3adb8]"
+          href="https://creativecommons.org/licenses/by-sa/2.1/jp/deed.en"
+          target="_blank"
+          rel="noreferrer"
+        >
+          CC BY-SA 2.1 JP
+        </a>
+      </p>
 
       {/* Minimal loading overlay while local 177-muscle GLB initializes */}
       {isLoading && (

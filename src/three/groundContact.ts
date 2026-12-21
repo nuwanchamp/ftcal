@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { ExerciseAnimationId } from '../types/anatomy';
-import type { HumanoidJoints } from './realMuscleRig';
+import type { HandPoser, HumanoidJoints } from './realMuscleRig';
 
 /** Bone-local contact probe points (rest-pose geometry extremes), keyed by joint name. */
 export type ContactProbes = Partial<Record<keyof HumanoidJoints, Float32Array>>;
@@ -31,7 +31,32 @@ export interface SupportSpec {
   pin?: boolean;
   /** Extra apparatus the support needs */
   prop?: 'declineBox';
+  /** Hands wrapped round bars */
+  grip?: BarGrip;
+  /** Planted hands keep their authored tilt instead of lying flat (up on the fingertips) */
+  tiltedHands?: boolean;
 }
+
+/** A straight bar (world metres): a point on its axis and its direction */
+export interface Bar {
+  point: [number, number, number];
+  dir: [number, number, number];
+}
+
+export interface BarGrip {
+  L: Bar;
+  R: Bar;
+  /** The bars carry the body (hanging, dips): it moves with the hands instead of the arms stretching */
+  carry: boolean;
+}
+
+/** Pull-up bar (equipment.ts: y = 2.24 m, along x) */
+const PULLUP_BAR: Bar = { point: [0, 2.24, 0], dir: [1, 0, 0] };
+/** Inverted-row bar (y = 0.92 m, z = 0.1, along x) */
+const LOW_BAR: Bar = { point: [0, 0.92, 0.1], dir: [1, 0, 0] };
+/** Parallel dip rails (y = 1.18 m at x = ±0.34, along z); the figure's left is +x */
+const DIP_RAIL_L: Bar = { point: [0.34, 1.18, 0], dir: [0, 0, 1] };
+const DIP_RAIL_R: Bar = { point: [-0.34, 1.18, 0], dir: [0, 0, 1] };
 
 /** Height of the bench that elevates the feet in decline push-ups (m) */
 export const DECLINE_BOX_HEIGHT = 0.45;
@@ -47,6 +72,8 @@ const ON_HANDS_AND_FEET: SupportSpec = {
   pin: true,
 };
 const LYING: SupportSpec = { contacts: c('hips', 'abdomen', 'chest', 'head') };
+const HANGING: SupportSpec = { contacts: [], grip: { L: PULLUP_BAR, R: PULLUP_BAR, carry: true } };
+const ON_DIP_RAILS: SupportSpec = { contacts: [], grip: { L: DIP_RAIL_L, R: DIP_RAIL_R, carry: true } };
 
 const SUPPORT: Partial<Record<ExerciseAnimationId, SupportSpec>> = {
   pushup: ON_HANDS_AND_FEET,
@@ -66,8 +93,8 @@ const SUPPORT: Partial<Record<ExerciseAnimationId, SupportSpec>> = {
   },
   // Forearm plank: forearms and toes
   plank: { contacts: c('elbowL', 'elbowR', 'ankleL', 'ankleR'), tilt: true, pin: true },
-  // Kneeling wrist push-up: hands and shins
-  wrist_pushup: { contacts: c('wristL', 'wristR', 'kneeL', 'kneeR'), tilt: true, pin: true },
+  // Kneeling wrist push-up: hands and shins; the palms lift onto the fingertips
+  wrist_pushup: { contacts: c('wristL', 'wristR', 'kneeL', 'kneeR'), tilt: true, pin: true, tiltedHands: true },
   // Right forearm and the edge of the lower (right) foot; the left foot is stacked on top
   side_plank: { contacts: c('elbowR', 'ankleR'), tilt: true, pin: true },
   handstand_hold: { contacts: c('wristL', 'wristR'), pin: true },
@@ -88,12 +115,19 @@ const SUPPORT: Partial<Record<ExerciseAnimationId, SupportSpec>> = {
   single_leg_rdl: { contacts: c('ankleL'), pin: true },
   single_calf_raise: { contacts: c('ankleL'), pin: true },
   // Hands on the bar, heels on the floor
-  australian_row: { contacts: [], plant: FEET, pin: true },
+  australian_row: { contacts: [], plant: FEET, pin: true, grip: { L: LOW_BAR, R: LOW_BAR, carry: false } },
+  pullup: HANGING,
+  chinup: HANGING,
+  muscle_up: HANGING,
+  dead_hang: HANGING,
+  hanging_leg_raise: HANGING,
+  dip: ON_DIP_RAILS,
+  l_sit: ON_DIP_RAILS,
 };
 
 /**
- * Support for an exercise (`null` = hanging or on bars: only keep hands / feet out of the
- * floor). With no exercise the figure stands.
+ * Support for an exercise (`null`: only keep hands / feet out of the floor). With no exercise
+ * the figure stands.
  */
 export function supportFor(animationId: ExerciseAnimationId | null): SupportSpec | null {
   if (!animationId) return STANDING;
@@ -163,6 +197,13 @@ const _r0 = new THREE.Quaternion();
 const _r1 = new THREE.Quaternion();
 const _r2 = new THREE.Quaternion();
 const _euler = new THREE.Euler();
+const _g = new THREE.Vector3();
+const _across = new THREE.Vector3();
+const _barDir = new THREE.Vector3();
+const _shift = new THREE.Vector3();
+const _qAlign = new THREE.Quaternion();
+const _qParent = new THREE.Quaternion();
+const _identity = new THREE.Quaternion();
 
 const acosClamped = (x: number) => Math.acos(THREE.MathUtils.clamp(x, -1, 1));
 
@@ -176,6 +217,7 @@ const acosClamped = (x: number) => Math.acos(THREE.MathUtils.clamp(x, -1, 1));
 export class GroundContactSolver {
   private readonly joints: HumanoidJoints;
   private readonly probes: ContactProbes;
+  private readonly hands: HandPoser['grip'] | null;
   private readonly saved = new Map<JointKey, THREE.Euler>();
   private readonly savedRootPos = new THREE.Vector3();
   private readonly savedRootQuat = new THREE.Quaternion();
@@ -186,9 +228,10 @@ export class GroundContactSolver {
   /** Last body correction, for inspection: vertical shift (m), pitch & roll (rad) */
   readonly correction = { dy: 0, pitch: 0, roll: 0 };
 
-  constructor(joints: HumanoidJoints, probes: ContactProbes) {
+  constructor(joints: HumanoidJoints, probes: ContactProbes, hands?: HandPoser['grip']) {
     this.joints = joints;
     this.probes = probes;
+    this.hands = hands ?? null;
     for (const key of ADJUSTED) this.saved.set(key, new THREE.Euler());
   }
 
@@ -304,10 +347,20 @@ export class GroundContactSolver {
       }
     }
 
-    // 4. Plant supporting hands / feet exactly; lift any other hand / foot out of the floor
+    // 4. Hands round their bars
+    const gripping = !!support?.grip && !!this.hands;
+    if (gripping) this.gripBars(support!.grip!, weight);
+
+    // 5. Plant supporting hands / feet exactly; lift any other hand / foot out of the floor
     for (const limb of LIMBS) {
-      const endMin = this.lowestY(limb.end);
+      const isHand = limb.end === 'wristL' || limb.end === 'wristR';
+      if (gripping && isHand) continue;
       const contact = planted.find((s) => s.key === limb.end);
+      // A hand carrying the body lies flat: palm down, fingers where the animation points them
+      if (contact && isHand && this.hands && !support?.tiltedHands) {
+        this.flattenHand(limb.end, this.hands[limb.end === 'wristL' ? 'L' : 'R'].palm, weight);
+      }
+      const endMin = this.lowestY(limb.end);
       let dx = 0;
       let dy = 0;
       let dz = 0;
@@ -320,6 +373,80 @@ export class GroundContactSolver {
       dy *= weight;
       if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) > 1e-4) this.reach(limb, dx, dy, dz);
     }
+  }
+
+  /**
+   * Wraps each hand round its bar: turns the hand so the bar runs across the palm, then moves
+   * it (two-bone IK) until the bar sits in the curled fingers. A carrying bar moves the body
+   * with the hands; otherwise the body only moves when an arm cannot reach.
+   */
+  private gripBars(grip: BarGrip, weight: number): void {
+    const { root } = this.joints;
+    const arms = [LIMBS[0], LIMBS[1]];
+    const delta = [new THREE.Vector3(), new THREE.Vector3()];
+    for (let pass = 0; pass < 2; pass++) {
+      arms.forEach((limb, i) => {
+        const side = limb.end === 'wristL' ? 'L' : 'R';
+        const bar = grip[side];
+        const hand = this.hands![side];
+        const C = this.joints[limb.end];
+        // Bar across the palm (minimal turn of the hand)
+        C.getWorldQuaternion(_qEnd);
+        _across.copy(hand.across).applyQuaternion(_qEnd).normalize();
+        _barDir.set(bar.dir[0], bar.dir[1], bar.dir[2]).normalize();
+        if (_across.dot(_barDir) < 0) _barDir.negate();
+        _qAlign.setFromUnitVectors(_across, _barDir);
+        _qAlign.slerp(_identity, 1 - weight);
+        _qEnd.premultiply(_qAlign);
+        C.parent!.getWorldQuaternion(_qParent);
+        C.quaternion.copy(_qParent.invert().multiply(_qEnd));
+        C.updateMatrixWorld(true);
+        // Grip centre onto the bar axis
+        _g.copy(hand.centre).applyMatrix4(C.matrixWorld);
+        _t.set(bar.point[0], bar.point[1], bar.point[2]);
+        _t.addScaledVector(_barDir, _g.clone().sub(_t).dot(_barDir));
+        delta[i].subVectors(_t, _g).multiplyScalar(weight);
+      });
+      // Move the body: all of the shared offset when the bars carry it, else only what the
+      // arms cannot reach
+      _shift.set(0, 0, 0);
+      if (grip.carry) {
+        _shift.addVectors(delta[0], delta[1]).multiplyScalar(0.5);
+      } else {
+        arms.forEach((limb, i) => {
+          _a.setFromMatrixPosition(this.joints[limb.upper].matrixWorld);
+          _b.setFromMatrixPosition(this.joints[limb.mid].matrixWorld);
+          _c.setFromMatrixPosition(this.joints[limb.end].matrixWorld);
+          const reach = _a.distanceTo(_b) + _b.distanceTo(_c) - 0.004;
+          _t.copy(_c).add(delta[i]).sub(_a);
+          const excess = _t.length() - reach;
+          if (excess > 0) _shift.addScaledVector(_t.normalize(), excess / arms.length);
+        });
+      }
+      if (_shift.lengthSq() > 1e-10) {
+        root.position.add(_shift);
+        root.updateMatrixWorld(true);
+        this.correction.dy += _shift.y;
+        delta[0].sub(_shift);
+        delta[1].sub(_shift);
+      }
+      arms.forEach((limb, i) => {
+        if (delta[i].lengthSq() > 1e-10) this.reach(limb, delta[i].x, delta[i].y, delta[i].z);
+      });
+    }
+  }
+
+  /** Turns a hand (minimally) so its palm faces straight down. */
+  private flattenHand(key: JointKey, palm: THREE.Vector3, weight: number): void {
+    const C = this.joints[key];
+    C.getWorldQuaternion(_qEnd);
+    _across.copy(palm).applyQuaternion(_qEnd).normalize();
+    _qAlign.setFromUnitVectors(_across, _barDir.set(0, -1, 0));
+    _qAlign.slerp(_identity, 1 - weight);
+    _qEnd.premultiply(_qAlign);
+    C.parent!.getWorldQuaternion(_qParent);
+    C.quaternion.copy(_qParent.invert().multiply(_qEnd));
+    C.updateMatrixWorld(true);
   }
 
   /** Vertical shift only: the lowest contact touches its surface and nothing goes under. */
@@ -507,8 +634,9 @@ export class GroundContactSolver {
     B.quaternion.multiply(_r1);
     A.updateMatrixWorld(true);
 
-    // Keep the hand / foot's world orientation (a flat palm stays flat)
-    B.getWorldQuaternion(_qb);
+    // Keep the hand / foot's world orientation (a flat palm stays flat); the hand's parent is
+    // the last forearm twist bone, not the elbow
+    C.parent!.getWorldQuaternion(_qb);
     C.quaternion.copy(_qb.invert().multiply(_qEnd));
     C.updateMatrixWorld(true);
   }

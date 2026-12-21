@@ -1,0 +1,136 @@
+"""
+Writes src/three/handFootAnatomy.ts: joint centres and bone radii of both hands and feet,
+measured from the OrganUI skeleton (BodyParts3D 3.0, CC BY-SA 2.1 Japan) and moved into the
+muscles.glb frame (see scripts/prepare-bones.mjs for the transform).
+
+Usage: python3 scripts/hand-foot-anatomy.py path/to/skeleton.glb > src/three/handFootAnatomy.ts
+"""
+import json
+import struct
+import sys
+
+import numpy as np
+
+SCALE = 1.6
+SHIFT = np.array([-0.00004, 0.00061, 0.05094])
+
+
+def load(path):
+    d = open(path, 'rb').read()
+    cl, = struct.unpack('<I', d[12:16])
+    j = json.loads(d[20:20 + cl])
+    off = 20 + cl
+    bl, = struct.unpack('<I', d[off:off + 4])
+    B = d[off + 8:off + 8 + bl]
+    out = {}
+    for node in j['nodes']:
+        prim = j['meshes'][node['mesh']]['primitives'][0]
+        a = j['accessors'][prim['attributes']['POSITION']]
+        bv = j['bufferViews'][a['bufferView']]
+        stride = bv.get('byteStride', 12)
+        start = bv.get('byteOffset', 0) + a.get('byteOffset', 0)
+        n = a['count']
+        p = np.zeros((n, 3))
+        for k in range(3):
+            p[:, k] = np.ndarray((n,), np.float32, B, start + k * 4, (stride,))
+        out[node['name']] = p * SCALE + SHIFT
+    return out
+
+
+S = load(sys.argv[1])
+
+
+def seg(name, distal):
+    """Proximal end, distal end and median shaft radius along the bone's principal axis."""
+    p = S[name]
+    c = p.mean(0)
+    _, _, vt = np.linalg.svd(p - c, full_matrices=False)
+    a = vt[0]
+    t = (p - c) @ a
+    r = np.linalg.norm((p - c) - np.outer(t, a), axis=1)
+    lo, hi = c + a * t.min(), c + a * t.max()
+    if distal(lo) > distal(hi):
+        lo, hi = hi, lo
+    return lo, hi, float(np.median(r))
+
+
+def chain(side, names, distal):
+    segs = [seg(f'{side}-{n}', distal) for n in names]
+    # Joint centres: midway between the touching ends of neighbouring bones
+    pts = [segs[0][0]]
+    for (_, hi, _), (lo, _, _) in zip(segs, segs[1:]):
+        pts.append((hi + lo) / 2)
+    pts.append(segs[-1][1])
+    return [p.round(4).tolist() for p in pts], [round(s[2], 4) for s in segs]
+
+
+def centre(side, name):
+    return S[f'{side}-{name}'].mean(0).round(4).tolist()
+
+
+FINGERS = {
+    'thumb': ['first-metacarpal-bone', 'thumb-proximal-phalanx', 'thumb-distal-phalanx'],
+    'index': ['second-metacarpal-bone', 'index-finger-proximal-phalanx', 'index-finger-middle-phalanx', 'index-finger-distal-phalanx'],
+    'middle': ['third-metacarpal-bone', 'middle-finger-proximal-phalanx', 'middle-finger-middle-phalanx', 'middle-finger-distal-phalanx'],
+    'ring': ['fourth-metacarpal-bone', 'ring-finger-proximal-phalanx', 'ring-finger-middle-phalanx', 'ring-finger-distal-phalanx'],
+    'little': ['fifth-metacarpal-bone', 'little-finger-proximal-phalanx', 'little-finger-middle-phalanx', 'little-finger-distal-phalanx'],
+}
+TOES = {
+    'big': ['first-metatarsal-bone', 'big-toe-proximal-phalanx', 'big-toe-distal-phalanx'],
+    'second': ['second-metatarsal-bone', 'second-toe-proximal-phalanx', 'second-toe-middle-phalanx', 'second-toe-distal-phalanx'],
+    'third': ['third-metatarsal-bone', 'third-toe-proximal-phalanx', 'third-toe-middle-phalanx', 'third-toe-distal-phalanx'],
+    'fourth': ['fourth-metatarsal-bone', 'fourth-toe-proximal-phalanx', 'fourth-toe-middle-phalanx', 'fourth-toe-distal-phalanx'],
+    'little': ['fifth-metatarsal-bone', 'little-toe-proximal-phalanx', 'little-toe-middle-phalanx', 'little-toe-distal-phalanx'],
+}
+
+out = {'hand': {}, 'foot': {}}
+for side, key in (('left', 'L'), ('right', 'R')):
+    hand = {}
+    for f, names in FINGERS.items():
+        pts, radii = chain(side, names, lambda p: -p[1])
+        hand[f] = {'points': pts, 'radii': radii}
+    hand['wrist'] = ((np.array(centre(side, 'scaphoid')) + np.array(centre(side, 'lunate'))) / 2).round(4).tolist()
+    hand['carpals'] = {n: centre(side, n) for n in ('scaphoid', 'lunate', 'triquetral', 'pisiform', 'trapezium', 'trapezoid', 'capitate', 'hamate')}
+    out['hand'][key] = hand
+
+    foot = {}
+    for t, names in TOES.items():
+        pts, radii = chain(side, names, lambda p: p[2])
+        foot[t] = {'points': pts, 'radii': radii}
+    cal = S[f'{side}-calcaneus']
+    foot['calcaneus'] = {'centre': cal.mean(0).round(4).tolist(), 'min': cal.min(0).round(4).tolist(), 'max': cal.max(0).round(4).tolist()}
+    foot['talus'] = centre(side, 'talus')
+    foot['navicular'] = centre(side, 'navicular')
+    foot['cuboid'] = centre(side, 'cuboid')
+    foot['sesamoids'] = centre(side, 'sesamoid-bones-of-the-foot')
+    tib = S[f'{side}-tibia']
+    fib = S[f'{side}-fibula']
+    foot['medialMalleolus'] = tib[tib[:, 1] < tib[:, 1].min() + 0.03].mean(0).round(4).tolist()
+    foot['lateralMalleolus'] = fib[fib[:, 1] < fib[:, 1].min() + 0.03].mean(0).round(4).tolist()
+    out['foot'][key] = foot
+
+print('/**')
+print(' * Joint centres and bone radii of the hands and feet in muscles.glb units, measured from')
+print(' * the OrganUI skeleton (BodyParts3D 3.0, CC BY-SA 2.1 Japan). Generated by')
+print(' * scripts/hand-foot-anatomy.py; do not edit by hand.')
+print(' *')
+print(' * Each finger / toe lists its points from the base of the metacarpal / metatarsal through')
+print(' * every joint to the tip of the last bone, and the shaft radius of each bone.')
+print(' */')
+print()
+print('type P = [number, number, number];')
+print('export interface DigitChain { points: P[]; radii: number[] }')
+print('export interface HandAnatomy {')
+print('  thumb: DigitChain; index: DigitChain; middle: DigitChain; ring: DigitChain; little: DigitChain;')
+print('  wrist: P;')
+print('  carpals: Record<string, P>;')
+print('}')
+print('export interface FootAnatomy {')
+print('  big: DigitChain; second: DigitChain; third: DigitChain; fourth: DigitChain; little: DigitChain;')
+print('  calcaneus: { centre: P; min: P; max: P };')
+print('  talus: P; navicular: P; cuboid: P; sesamoids: P; medialMalleolus: P; lateralMalleolus: P;')
+print('}')
+print()
+print(f"export const HAND_ANATOMY: Record<'L' | 'R', HandAnatomy> = {json.dumps(out['hand'])};")
+print()
+print(f"export const FOOT_ANATOMY: Record<'L' | 'R', FootAnatomy> = {json.dumps(out['foot'])};")

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { SUB_MUSCLES } from '../data/subMuscles';
 import type { MuscleId, SubMuscleId } from '../types/anatomy';
 import {
@@ -10,7 +11,7 @@ import {
   splitGeometryIntoSubHeads,
 } from './muscleDetail';
 import { extremePointsCollector, type ContactProbes } from './groundContact';
-import { SkinWeightField } from './skinTransfer';
+import { SkinWeightField, smoothSkinWeights } from './skinTransfer';
 import {
   ellipsoidSdf,
   meshSdf,
@@ -19,8 +20,31 @@ import {
   taperedCapsuleSdf,
   type CoreOptions,
   type Sdf,
-  type ShellRegionOptions,
 } from './extremityShells';
+import {
+  boneName,
+  buildBand,
+  buildFoot,
+  buildHand,
+  buildMalleoli,
+  DIGITS,
+  digitRotation,
+  fitBand,
+  GRIP_FLOOR,
+  GRIP_RELAXED,
+  GRIP_FIST,
+  HAND,
+  handKinematics,
+  handWeights,
+  mirrorGeometry,
+  poseHandPoints,
+  twistBlend,
+  TWIST_SEGMENTS,
+  type BandShape,
+  type Digit,
+  type HandKinematics,
+  type Side,
+} from './handsFeet';
 
 export interface HumanoidJoints {
   root: THREE.Object3D;
@@ -62,9 +86,28 @@ export interface RealHumanoidRig {
   highlightUniforms: Record<SubMuscleId, MuscleHighlightUniforms>;
   /** Bone-local extreme points of the geometry each bone drives (for floor contact) */
   contactProbes: ContactProbes;
+  /** Forearm twist and finger pose of both hands */
+  hands: HandPoser;
   /** Swap the non-highlighted figure palette between light atlas ivory and dark obsidian */
   applyPalette: (theme: 'studio' | 'obsidian') => void;
   dispose: () => void;
+}
+
+/** Forearm twist and finger pose of both hands */
+export interface HandPoser {
+  /**
+   * Current pose. Pronation (rad) turns the forearm from the anatomical palms-forward
+   * position: π puts the palm backwards (flat on the floor in a push-up, overhand on a bar).
+   * Grip: 0 = flat hand, ~0.28 relaxed, 1 = fingers wrapped round a bar.
+   */
+  state: { pronL: number; pronR: number; gripL: number; gripR: number };
+  /** Writes `state` to the forearm twist and finger bones */
+  apply: () => void;
+  /**
+   * Per hand, in wrist bone space (muscles.glb units): centre of the bar in a full grip, the
+   * direction across the palm the bar runs along, and the direction the palm faces
+   */
+  grip: Record<Side, { centre: THREE.Vector3; across: THREE.Vector3; palm: THREE.Vector3 }>;
 }
 
 export interface MuscleHighlightUniforms {
@@ -79,7 +122,8 @@ export const FIGURE_PALETTE = {
     deep: 0xa3a4a6,
     tendon: 0xeeeeec,
     core: 0x9c9ea1,
-    extremity: 0x9e9fa1,
+    extremity: 0xa9aaac,
+    bone: 0xd9d3c4,
   },
   obsidian: {
     muscle: 0x3d444d,
@@ -87,6 +131,7 @@ export const FIGURE_PALETTE = {
     tendon: 0x737a72,
     core: 0x181b1f,
     extremity: 0x2c3137,
+    bone: 0x5f5c55,
   },
 } as const;
 
@@ -96,6 +141,12 @@ export const FIGURE_PALETTE = {
  * Lets the red highlight fade softly into white tendons like an anatomy atlas plate.
  */
 function bakeMuscleBelly(geo: THREE.BufferGeometry): void {
+  const out = bellyProfile(geo, (t) => smoothstep(0.0, 0.16, t) * (1 - smoothstep(0.84, 1.0, t)));
+  geo.setAttribute('aBelly', new THREE.Float32BufferAttribute(out, 1));
+}
+
+/** `profile(t)` per vertex, t = 0..1 along the muscle's long axis (each body side on its own) */
+function bellyProfile(geo: THREE.BufferGeometry, profile: (t: number) => number): Float32Array {
   const pos = geo.attributes.position as THREE.BufferAttribute;
   const n = pos.count;
   const out = new Float32Array(n).fill(1);
@@ -103,15 +154,53 @@ function bakeMuscleBelly(geo: THREE.BufferGeometry): void {
   const left: number[] = [];
   const right: number[] = [];
   for (let i = 0; i < n; i++) (pos.getX(i) >= 0 ? left : right).push(i);
-  bakeBellyForSubset(pos, left, out);
-  bakeBellyForSubset(pos, right, out);
-  geo.setAttribute('aBelly', new THREE.Float32BufferAttribute(out, 1));
+  bakeBellyForSubset(pos, left, out, profile);
+  bakeBellyForSubset(pos, right, out, profile);
+  return out;
+}
+
+/**
+ * Moderate athletic build: how far (muscles.glb units, ~3.7 mm each 0.01) each muscle group's
+ * belly is filled out along its surface normals. Tendon ends and attachments stay in place.
+ */
+const BULK: Partial<Record<MuscleId | NonMuscleZone, number>> = {
+  chest: 0.032,
+  delts: 0.034,
+  biceps: 0.03,
+  triceps: 0.03,
+  forearms: 0.018,
+  traps: 0.026,
+  lats: 0.022,
+  upperBack: 0.016,
+  lowerBack: 0.016,
+  abs: 0.014,
+  obliques: 0.012,
+  glutes: 0.028,
+  quads: 0.032,
+  hamstrings: 0.026,
+  calves: 0.026,
+  neck: 0.012,
+};
+
+function bulkUp(geo: THREE.BufferGeometry, cls: MuscleId | NonMuscleZone): void {
+  const amount = BULK[cls];
+  if (!amount) return;
+  if (!geo.attributes.normal) geo.computeVertexNormals();
+  const mask = bellyProfile(geo, (t) => smoothstep(0.04, 0.32, t) * (1 - smoothstep(0.68, 0.96, t)));
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const nrm = geo.attributes.normal as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const d = amount * mask[i];
+    pos.setXYZ(i, pos.getX(i) + nrm.getX(i) * d, pos.getY(i) + nrm.getY(i) * d, pos.getZ(i) + nrm.getZ(i) * d);
+  }
+  pos.needsUpdate = true;
 }
 
 function bakeBellyForSubset(
   pos: THREE.BufferAttribute,
   ids: number[],
   out: Float32Array,
+  profile: (t: number) => number,
 ): void {
   const n = ids.length;
   if (n < 8) return;
@@ -149,7 +238,7 @@ function bakeBellyForSubset(
   for (const i of ids) {
     const t =
       ((pos.getX(i) - mx) * ax + (pos.getY(i) - my) * ay + (pos.getZ(i) - mz) * az - tMin) / range;
-    out[i] = smoothstep(0.0, 0.16, t) * (1 - smoothstep(0.84, 1.0, t));
+    out[i] = profile(t);
   }
 }
 
@@ -158,8 +247,8 @@ const GLB_MIN_Y = -3.2932;
 const GLB_HEIGHT = 6.5862;
 export const HUMAN_SCALE = 1.8 / GLB_HEIGHT; // ~0.2733
 
-/** Exact anatomical joint positions measured from public/models/muscles.glb local space */
-const BONE_WORLD_GLB = {
+/** Anatomical joint positions measured from public/models/muscles.glb local space */
+const BASE_BONE_GLB = {
   hips: new THREE.Vector3(0, -0.02, -0.08),
   abdomen: new THREE.Vector3(0, 0.56, -0.05),
   chest: new THREE.Vector3(0, 1.36, -0.08),
@@ -169,8 +258,9 @@ const BONE_WORLD_GLB = {
   shoulderR: new THREE.Vector3(-0.68, 1.98, -0.14),
   elbowL: new THREE.Vector3(0.86, 1.0, -0.1),
   elbowR: new THREE.Vector3(-0.86, 1.0, -0.1),
-  wristL: new THREE.Vector3(1.08, 0.08, 0.05),
-  wristR: new THREE.Vector3(-1.08, 0.08, 0.05),
+  // Wrist pivot between the scaphoid and lunate (radiocarpal joint) of the real skeleton
+  wristL: new THREE.Vector3(...HAND.L.wrist),
+  wristR: new THREE.Vector3(...HAND.R.wrist),
   hipL: new THREE.Vector3(0.34, -0.08, -0.1),
   hipR: new THREE.Vector3(-0.34, -0.08, -0.1),
   kneeL: new THREE.Vector3(0.35, -1.66, -0.04),
@@ -178,6 +268,29 @@ const BONE_WORLD_GLB = {
   ankleL: new THREE.Vector3(0.35, -3.02, -0.14),
   ankleR: new THREE.Vector3(-0.35, -3.02, -0.14),
 };
+type BaseBoneKey = keyof typeof BASE_BONE_GLB;
+type TwistBoneKey = `forearm${Side}${number}`;
+type DigitBoneKey = `${Digit}${Side}${number}`;
+type BoneKey = BaseBoneKey | TwistBoneKey | DigitBoneKey;
+
+const SIDES: Side[] = ['L', 'R'];
+const HAND_KIN: Record<Side, HandKinematics> = { L: handKinematics('L'), R: handKinematics('R') };
+
+/** Rest position of every bone (identity rest rotations) */
+const BONE_WORLD_GLB = { ...BASE_BONE_GLB } as Record<BoneKey, THREE.Vector3>;
+for (const side of SIDES) {
+  const elbow = BASE_BONE_GLB[`elbow${side}`];
+  const wrist = BASE_BONE_GLB[`wrist${side}`];
+  // Forearm twist bones from the elbow to the wrist: pronation is shared out along the forearm
+  for (let k = 1; k <= TWIST_SEGMENTS; k++) {
+    BONE_WORLD_GLB[boneName.twist(side, k) as TwistBoneKey] = elbow.clone().lerp(wrist, k / TWIST_SEGMENTS);
+  }
+  for (const d of DIGITS) {
+    HAND_KIN[side].digits[d].pivots.forEach((p, j) => {
+      BONE_WORLD_GLB[boneName.digit(d, side, j + 1) as DigitBoneKey] = p.clone();
+    });
+  }
+}
 
 const ALL_SUB_MUSCLE_IDS = Object.keys(SUB_MUSCLES) as SubMuscleId[];
 
@@ -539,33 +652,113 @@ function smoothstep(a: number, b: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-/**
- * Bone index registry for our 18-bone anatomical THREE.Skeleton.
- */
-const BONE_NAMES = [
-  'hips',
-  'abdomen',
-  'chest',
-  'neck',
-  'head',
-  'shoulderL',
-  'shoulderR',
-  'elbowL',
-  'elbowR',
-  'wristL',
-  'wristR',
-  'hipL',
-  'hipR',
-  'kneeL',
-  'kneeR',
-  'ankleL',
-  'ankleR',
-] as const;
+/** Parent of every bone in the skeleton hierarchy */
+const BONE_PARENT = {
+  hips: null,
+  abdomen: 'hips',
+  chest: 'abdomen',
+  neck: 'chest',
+  head: 'neck',
+  shoulderL: 'chest',
+  shoulderR: 'chest',
+  elbowL: 'shoulderL',
+  elbowR: 'shoulderR',
+  wristL: boneName.twist('L', TWIST_SEGMENTS),
+  wristR: boneName.twist('R', TWIST_SEGMENTS),
+  hipL: 'hips',
+  hipR: 'hips',
+  kneeL: 'hipL',
+  kneeR: 'hipR',
+  ankleL: 'kneeL',
+  ankleR: 'kneeR',
+} as Record<BoneKey, BoneKey | null>;
+for (const side of SIDES) {
+  for (let k = 1; k <= TWIST_SEGMENTS; k++) {
+    BONE_PARENT[boneName.twist(side, k) as BoneKey] = (k === 1 ? `elbow${side}` : boneName.twist(side, k - 1)) as BoneKey;
+  }
+  for (const d of DIGITS) {
+    for (let j = 1; j <= 3; j++) {
+      BONE_PARENT[boneName.digit(d, side, j) as BoneKey] = (j === 1 ? `wrist${side}` : boneName.digit(d, side, j - 1)) as BoneKey;
+    }
+  }
+}
 
-type BoneKey = (typeof BONE_NAMES)[number];
-const BONE_IDX: Record<BoneKey, number> = Object.fromEntries(
-  BONE_NAMES.map((name, i) => [name, i]),
-) as Record<BoneKey, number>;
+/** Bone index registry of the THREE.Skeleton (parents always come before their children) */
+const BONE_NAMES: BoneKey[] = [];
+{
+  const visit = (key: BoneKey) => {
+    BONE_NAMES.push(key);
+    for (const child of Object.keys(BONE_PARENT) as BoneKey[]) if (BONE_PARENT[child] === key) visit(child);
+  };
+  visit('hips');
+}
+const BONE_IDX = Object.fromEntries(BONE_NAMES.map((name, i) => [name, i])) as Record<BoneKey, number>;
+const boneIndexOf = (name: string) => BONE_IDX[name as BoneKey];
+
+/** Forearm axis per side: elbow → wrist */
+const FOREARM = Object.fromEntries(
+  SIDES.map((side) => {
+    const e = BASE_BONE_GLB[`elbow${side}`];
+    const w = BASE_BONE_GLB[`wrist${side}`];
+    const ab = w.clone().sub(e);
+    return [side, { e, ab, len2: ab.lengthSq(), axis: ab.clone().normalize() }];
+  }),
+) as Record<Side, { e: THREE.Vector3; ab: THREE.Vector3; len2: number; axis: THREE.Vector3 }>;
+
+/** Position along the forearm: 0 at the elbow, 1 at the wrist pivot */
+function forearmT(side: Side, x: number, y: number, z: number): number {
+  const f = FOREARM[side];
+  return ((x - f.e.x) * f.ab.x + (y - f.e.y) * f.ab.y + (z - f.e.z) * f.ab.z) / f.len2;
+}
+
+/** Wrist band: across the end of the forearm muscles, just above the wrist pivot */
+const WRIST_CLIP = -0.012;
+const WRIST_BAND_OFFSET = -0.036;
+/** How far out from the midline (GLB units) the collarbones are drawn */
+const CLAVICLE_SHOWN = 0.3;
+const WRIST_BAND_HALF = 0.034;
+/** Ankle band: above the ankle bones, round the end of the shin muscles */
+const ANKLE_CLIP = 0.05;
+const ANKLE_BAND_OFFSET = 0.075;
+const ANKLE_BAND_HALF = 0.034;
+const SHIN = Object.fromEntries(
+  SIDES.map((side) => {
+    const k = BASE_BONE_GLB[`knee${side}`];
+    const a = BASE_BONE_GLB[`ankle${side}`];
+    return [side, a.clone().sub(k).normalize()];
+  }),
+) as Record<Side, THREE.Vector3>;
+
+/** Signed distance past the wrist band clip plane (positive towards the hand) */
+function pastWrist(x: number, y: number, z: number): number {
+  const side: Side = x >= 0 ? 'L' : 'R';
+  const w = BASE_BONE_GLB[`wrist${side}`];
+  const ax = FOREARM[side].axis;
+  return (x - w.x) * ax.x + (y - w.y) * ax.y + (z - w.z) * ax.z - WRIST_CLIP;
+}
+
+/** Signed distance below the ankle band clip plane (positive towards the foot) */
+function pastAnkle(x: number, y: number, z: number): number {
+  const side: Side = x >= 0 ? 'L' : 'R';
+  const a = BASE_BONE_GLB[`ankle${side}`];
+  const ax = SHIN[side];
+  // Height above the ankle pivot along the shin, measured downwards
+  return (x - a.x) * ax.x + (y - a.y) * ax.y + (z - a.z) * ax.z + ANKLE_CLIP;
+}
+
+/** Intrinsic hand & foot muscles: the smooth hands and feet replace them */
+function isHandOrFootIntrinsic(n: string): boolean {
+  return (
+    n.includes('-hand') ||
+    n.includes('-foot') ||
+    n === 'palmar-interossei' ||
+    n === 'plantar-interossei' ||
+    /^(abductor-pollicis-brevis|flexor-pollicis-brevis|opponens-pollicis|adductor-pollicis|palmaris-brevis)/.test(n) ||
+    /^(extensor-digitorum-brevis|extensor-hallucis-brevis|abductor-hallucis|flexor-digitorum-brevis|quadratus-plantae|flexor-hallucis-brevis|adductor-hallucis)/.test(
+      n,
+    )
+  );
+}
 
 /**
  * Computes clean anatomical smooth skinning weights for a single vertex in
@@ -608,9 +801,13 @@ function computeVertexWeights(
     outW[3] = 0;
   };
 
+  const side: Side = isLeft ? 'L' : 'R';
   const sh: BoneKey = isLeft ? 'shoulderL' : 'shoulderR';
   const el: BoneKey = isLeft ? 'elbowL' : 'elbowR';
-  const wr: BoneKey = isLeft ? 'wristL' : 'wristR';
+  const setTwist = () => {
+    const { i0, i1, f } = twistBlend(forearmT(side, x, y, z));
+    set2(i0 === 0 ? el : (boneName.twist(side, i0) as BoneKey), boneName.twist(side, i1) as BoneKey, f);
+  };
   const hp: BoneKey = isLeft ? 'hipL' : 'hipR';
   const kn: BoneKey = isLeft ? 'kneeL' : 'kneeR';
   const ak: BoneKey = isLeft ? 'ankleL' : 'ankleR';
@@ -626,28 +823,6 @@ function computeVertexWeights(
     return;
   }
 
-  // Hand intrinsic muscles (including palmar-interossei which lacks '-hand' suffix!)
-  if (
-    meshName.includes('-hand') ||
-    meshName === 'palmar-interossei' ||
-    (/pollicis/.test(meshName) && !/longus/.test(meshName) && !/^extensor-/.test(meshName))
-  ) {
-    set1(wr);
-    return;
-  }
-
-  // Foot intrinsic muscles (including plantar-interossei & brevis toe muscles!)
-  if (
-    meshName.includes('-foot') ||
-    meshName === 'plantar-interossei' ||
-    /^(abductor-hallucis|flexor-digitorum-brevis|extensor-digitorum-brevis|extensor-hallucis-brevis|quadratus-plantae|flexor-hallucis-brevis|adductor-hallucis)/.test(
-      meshName,
-    )
-  ) {
-    set1(ak);
-    return;
-  }
-
   // Neck muscles blend smoothly chest -> neck -> head
   if (cls === 'neck') {
     if (y > 2.45) {
@@ -658,15 +833,11 @@ function computeVertexWeights(
     return;
   }
 
-  // Forearms -> elbow, handing over fully to the wrist so finger tendons move with the hand
+  // Forearms -> the twist bones along the forearm, so pronation turns the wrist end fully and
+  // the elbow end not at all; the muscles end in the wrist band, so none ride on the hand
   if (cls === 'forearms') {
-    if (y < 0.24) {
-      set2(el, wr, smoothstep(0.24, 0.04, y));
-    } else if (y > 1.05) {
-      set2(sh, el, smoothstep(1.38, 0.98, y));
-    } else {
-      set1(el);
-    }
+    if (y > 1.05) set2(sh, el, smoothstep(1.38, 0.98, y));
+    else setTwist();
     return;
   }
 
@@ -689,10 +860,11 @@ function computeVertexWeights(
     return;
   }
 
-  // Chest -> mostly chest, subtle shoulder attachment blend on far outer lateral edge
+  // Chest -> chest; its tendon rides with the upper arm it inserts on, so a raised arm
+  // stretches the armpit fold instead of leaving the tendon end behind as a spike
   if (cls === 'chest') {
-    if (ax > 0.56 && y > 1.6) {
-      set2('chest', sh, smoothstep(0.56, 0.84, ax) * 0.55);
+    if (ax > 0.5 && y > 1.55) {
+      set2('chest', sh, smoothstep(0.5, 0.68, ax) * 0.95);
     } else {
       set2('abdomen', 'chest', smoothstep(1.12, 1.38, y));
     }
@@ -709,19 +881,20 @@ function computeVertexWeights(
     return;
   }
 
-  // Lats -> smooth V-taper blend abdomen -> chest -> tiny shoulder follow
+  // Lats -> smooth V-taper blend abdomen -> chest; the tendon follows the upper arm
   if (cls === 'lats') {
-    if (ax > 0.58 && y > 1.55) {
-      set2('chest', sh, smoothstep(0.58, 0.82, ax) * 0.4);
+    if (ax > 0.52 && y > 1.55) {
+      set2('chest', sh, smoothstep(0.52, 0.68, ax) * smoothstep(1.55, 1.72, y) * 0.95);
     } else {
       set2('abdomen', 'chest', smoothstep(0.62, 1.45, y));
     }
     return;
   }
 
-  // Upper Back & Lower Back
+  // Upper Back & Lower Back (teres and rotator cuff tendons end on the upper arm)
   if (cls === 'upperBack') {
-    set1('chest');
+    if (ax > 0.52) set2('chest', sh, smoothstep(0.52, 0.7, ax) * 0.9);
+    else set1('chest');
     return;
   }
   if (cls === 'lowerBack') {
@@ -759,8 +932,10 @@ function computeVertexWeights(
   // Calves & Achilles tendon
   if (cls === 'calves' || cls === 'tendon') {
     if (y < -2.72) {
-      // Fully on the ankle below the joint so toe tendons stay inside the foot shell
-      set2(kn, ak, smoothstep(-2.78, -3.04, y));
+      // The shin tendons end in the ankle band and stay on the shin; the Achilles tendon
+      // hands over to the foot on its way down to the heel
+      if (cls === 'calves') set1(kn);
+      else set2(kn, ak, smoothstep(-2.86, -3.1, y));
     } else if (y > -1.48) {
       set2(hp, kn, smoothstep(-1.32, -1.58, y));
     } else {
@@ -774,7 +949,8 @@ function computeVertexWeights(
   if (y > 2.25) {
     set1('head');
   } else if (ax > 0.72 && y > -0.85 && y < 1.38) {
-    set1(y < 0.12 ? wr : el);
+    if (y < 1.0) setTwist();
+    else set1(el);
   } else if (y > 1.35) {
     if (ax > 0.68) set1(sh);
     else set1('chest');
@@ -782,7 +958,7 @@ function computeVertexWeights(
     if (ax > 0.68) set1(el);
     else set1('abdomen');
   } else if (y > -0.25) {
-    if (ax > 0.75) set1(wr);
+    if (ax > 0.75) setTwist();
     else if (ax > 0.25 && y < 0.08) set1(hp);
     else set1('hips');
   } else if (y > -1.65) {
@@ -795,65 +971,49 @@ function computeVertexWeights(
 }
 
 /**
- * Hand & foot shell regions in muscles.glb space (left side = +x, mirrored for the right).
- * Fingers/toes get tubes around their tendons; palm, wrist, midfoot and ankle get
- * per-slice hull fills (inset under the muscles above the wrist/ankle).
+ * Skin weights of the skeleton: each bone rides rigidly on its joint, except the spine, which
+ * bends with the back muscles, and the forearm bones, which twist along the forearm.
  */
-function createExtremityShellRegions(): Array<{ region: ShellRegion; weightCls: MuscleId }> {
-  const out: Array<{ region: ShellRegion; weightCls: MuscleId }> = [];
-  const FINGER_R = 0.021;
-  const TOE_R = 0.022;
-  for (const side of [1, -1] as const) {
-    const xLo = (a: number, b: number) => (side > 0 ? a : -b);
-    const xHi = (a: number, b: number) => (side > 0 ? b : -a);
-
-    const hand: ShellRegionOptions = {
-      min: new THREE.Vector3(xLo(0.8, 1.4), -0.68, -0.22),
-      max: new THREE.Vector3(xHi(0.8, 1.4), 0.62, 0.42),
-      voxel: 0.0072,
-      blurPasses: 3,
-      // Full tubes below the wrist, fading out across the distal forearm
-      radius: (_x, y) => FINGER_R * (1 - smoothstep(0.04, 0.14, y)),
-      fills: [
-        {
-          axis: 1,
-          // Wrist/forearm core keeps going under the muscle bellies so its end stays hidden
-          weight: (y) => 1 - smoothstep(0.42, 0.56, y),
-          offset: (y) => THREE.MathUtils.lerp(FINGER_R, -0.014, smoothstep(0.04, 0.16, y)),
-          linkRadius: 0.028,
-        },
-      ],
-    };
-    out.push({ region: new ShellRegion(hand), weightCls: 'forearms' });
-
-    const foot: ShellRegionOptions = {
-      min: new THREE.Vector3(xLo(0.1, 0.64), -3.36, -0.44),
-      max: new THREE.Vector3(xHi(0.1, 0.64), -2.3, 0.58),
-      voxel: 0.008,
-      // Thin at the back of the heel so the smooth calcaneus pad (not the flat Achilles) shapes it
-      radius: (_x, y, z) =>
-        TOE_R * (1 - smoothstep(-3.04, -2.86, y)) * THREE.MathUtils.lerp(0.35, 1, smoothstep(-0.26, -0.14, z)),
-      fills: [
-        {
-          // Foot body: slices across the length of the foot (toes stay separate);
-          // hands the back of the heel over to the calcaneus pad below
-          axis: 2,
-          weight: (z) => smoothstep(-0.34, -0.18, z),
-          offset: () => TOE_R,
-          filter: (_x, y) => y < -2.98,
-          linkRadius: 0.026,
-        },
-      ],
-      solids: [
-        // Heel (calcaneus + fat pad), placed from the Achilles insertion and plantar muscle origins
-        ellipsoidSdf(side * 0.29, -3.19, -0.255, 0.076, 0.09, 0.105),
-        // Ankle & distal shin core along the measured leg axis, inset under the tendons
-        taperedCapsuleSdf([side * 0.3, -3.06, -0.12], [side * 0.33, -2.45, -0.18], 0.08, 0.06),
-      ],
-    };
-    out.push({ region: new ShellRegion(foot), weightCls: 'calves' });
+function skeletonVertexWeights(
+  name: string,
+  x: number,
+  y: number,
+  z: number,
+  outIdx: [number, number, number, number],
+  outW: [number, number, number, number],
+): void {
+  const side: Side = name.startsWith('right-') ? 'R' : name.startsWith('left-') ? 'L' : x >= 0 ? 'L' : 'R';
+  const set = (b0: BoneKey, b1: BoneKey = b0, t = 0) => {
+    outIdx[0] = BONE_IDX[b0];
+    outIdx[1] = BONE_IDX[b1];
+    outIdx[2] = outIdx[3] = 0;
+    outW[1] = b0 === b1 ? 0 : clamp(t, 0, 1);
+    outW[0] = 1 - outW[1];
+    outW[2] = outW[3] = 0;
+  };
+  if (/cervical|atlas|axis-c2/.test(name)) {
+    if (y > 2.45) set('neck', 'head', smoothstep(2.45, 2.75, y));
+    else set('chest', 'neck', smoothstep(1.92, 2.28, y));
+  } else if (/lumbar/.test(name)) {
+    if (y < 0.6) set('hips', 'abdomen', smoothstep(0.1, 0.6, y));
+    else set('abdomen', 'chest', smoothstep(0.85, 1.55, y));
+  } else if (/sacrum|hip-bone|coccyx/.test(name)) {
+    set('hips');
+  } else if (/humerus/.test(name)) {
+    set(`shoulder${side}`);
+  } else if (/radius|ulna/.test(name)) {
+    const { i0, i1, f } = twistBlend(forearmT(side, x, y, z));
+    set(i0 === 0 ? `elbow${side}` : (boneName.twist(side, i0) as BoneKey), boneName.twist(side, i1) as BoneKey, f);
+  } else if (/femur/.test(name)) {
+    set(`hip${side}`);
+  } else if (/patella/.test(name)) {
+    set(`hip${side}`, `knee${side}`, 0.4);
+  } else if (/tibia|fibula/.test(name)) {
+    set(`knee${side}`);
+  } else {
+    // Rib cage, sternum, inner clavicles and the thoracic spine
+    set('chest');
   }
-  return out;
 }
 
 /** Ellipsoid tilted about the X axis by `tilt` radians (top leaning back for positive tilt). */
@@ -923,8 +1083,8 @@ function loftSdf(knots: Array<[number, number, number, number, number]>, power =
 
 /**
  * Smooth, featureless "silhouette" head (mannequin style) sized to the real scalp and facial
- * muscles it replaces: a lofted skull and face with a tapering jaw, a soft nose and ears,
- * plus a neck column just beneath the neck muscles so no light shows between them.
+ * muscles it replaces: a lofted skull and face with a tapering jaw, ears and a faint seam down
+ * the middle, plus a neck column just beneath the neck muscles so no light shows between them.
  */
 function buildSilhouetteHead(): THREE.BufferGeometry | null {
   // [y, half-width, front z, back z, egg] from the chin up to the crown
@@ -952,13 +1112,10 @@ function buildSilhouetteHead(): THREE.BufferGeometry | null {
   const NECK_DEPTH = 1.12;
   const neckColumn = taperedCapsuleSdf([0, 2.66, -0.04 / NECK_DEPTH], [0, 2.2, -0.08 / NECK_DEPTH], 0.135, 0.15);
   const neck: Sdf = (x, y, z) => neckColumn(x, y, z / NECK_DEPTH);
-  const head = smoothUnion(
-    0.03,
-    skull,
-    taperedCapsuleSdf([0, 2.9, 0.325], [0, 2.79, 0.368], 0.022, 0.032), // nose
-    ear(1),
-    ear(-1),
-  );
+  const smooth = smoothUnion(0.03, skull, ear(1), ear(-1));
+  // Mannequin seam: a faint ridge down the middle of the face, over the crown and down the back
+  const head: Sdf = (x, y, z) =>
+    smooth(x, y, z) - 0.006 * Math.exp(-Math.abs(x) / 0.02) * smoothstep(2.5, 2.64, y);
   return meshSdf(
     smoothUnion(0.09, head, neck),
     new THREE.Vector3(-0.38, 1.98, -0.47),
@@ -1013,10 +1170,13 @@ const BODY_CORE_OPTIONS: CoreOptions = {
     ellipsoidSdf(0, 0, -0.06, 0.3, 0.26, 0.26),
     ellipsoidSdf(0, 0.1, -0.22, 0.1, 0.16, 0.08),
   ],
-  // The upper arms stay free of the core, so raising an arm never stretches a web from it
-  exclude: [1, -1].map((side) =>
-    taperedCapsuleSdf([side * 0.71, 1.9, -0.13], [side * 0.9, 0.85, -0.1], 0.13, 0.15),
-  ),
+  exclude: [
+    // The upper arms stay free of the core, so raising an arm never stretches a web from it
+    ...[1, -1].map((side) => taperedCapsuleSdf([side * 0.71, 1.9, -0.13], [side * 0.9, 0.85, -0.1], 0.13, 0.15)),
+    // The rib cage and shoulder girdle fill the chest and shoulders: a core there would show
+    // wherever the pecs, lats and shoulders move off it (a raised arm opens the armpit)
+    ellipsoidSdf(0, 1.74, -0.04, 0.98, 0.5, 0.66),
+  ],
   // Open to the front, back and sides; the neck and thigh cuts stay closed
   openFaces: [true, true, false, false, true, true],
   blurPasses: 2,
@@ -1041,14 +1201,35 @@ async function loadMuscleModel() {
   return loader.parseAsync(bytes.buffer, '');
 }
 
+/** The skeleton (public/models/bones.glb), shipped the same way as the muscles */
+async function loadBonesModel() {
+  const musclePath = (import.meta.env.VITE_MUSCLE_MODEL_PATH as string | undefined) ?? 'models/muscles.glb';
+  const path = musclePath.replace(/muscles(\.[^/]*)$/, 'bones$1');
+  const url = `${import.meta.env.BASE_URL}${path}`;
+  try {
+    const loader = new GLTFLoader();
+    if (!path.endsWith('.b64.txt')) return await loader.loadAsync(url);
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`${res.status}`);
+    const bin = atob((await res.text()).trim());
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return await loader.parseAsync(bytes.buffer, '');
+  } catch (err) {
+    console.warn(`Skeleton not loaded from ${url}`, err);
+    return null;
+  }
+}
+
 /**
- * Loads the real MIT-licensed 177-muscle sculpted human body from `/models/muscles.glb`
- * and binds every muscle mesh cleanly to our articulated 18-bone THREE.Skeleton!
+ * Loads the 177-muscle human body from `/models/muscles.glb` and the skeleton from
+ * `/models/bones.glb` (both BodyParts3D, CC BY-SA 2.1 Japan; see public/models/ATTRIBUTION.md)
+ * and binds every mesh to the articulated THREE.Skeleton, with smooth hands, feet and head.
  */
 export async function loadRealMuscleHumanoid(
   maxAnisotropy = 4,
 ): Promise<RealHumanoidRig> {
-  const gltf = await loadMuscleModel();
+  const [gltf, bonesGltf] = await Promise.all([loadMuscleModel(), loadBonesModel()]);
 
   // Seamless 512×512 anatomical striated muscle fascicle PBR map suite
   const fiberMaps = createMuscleFiberPBRMaps(maxAnisotropy);
@@ -1080,23 +1261,7 @@ export async function loadRealMuscleHumanoid(
     return bone;
   };
 
-  makeBone('hips');
-  makeBone('abdomen', 'hips');
-  makeBone('chest', 'abdomen');
-  makeBone('neck', 'chest');
-  makeBone('head', 'neck');
-  makeBone('shoulderL', 'chest');
-  makeBone('shoulderR', 'chest');
-  makeBone('elbowL', 'shoulderL');
-  makeBone('elbowR', 'shoulderR');
-  makeBone('wristL', 'elbowL');
-  makeBone('wristR', 'elbowR');
-  makeBone('hipL', 'hips');
-  makeBone('hipR', 'hips');
-  makeBone('kneeL', 'hipL');
-  makeBone('kneeR', 'hipR');
-  makeBone('ankleL', 'kneeL');
-  makeBone('ankleR', 'kneeR');
+  for (const key of BONE_NAMES) makeBone(key, BONE_PARENT[key] ?? undefined);
 
   const boneList = BONE_NAMES.map((k) => bones[k]);
   sceneNode.updateMatrixWorld(true);
@@ -1278,12 +1443,49 @@ export async function loadRealMuscleHumanoid(
     return new THREE.Float32BufferAttribute(out, 3);
   };
 
-  // Solid skin shells for hands & feet, grown from the real tendons/intrinsic muscles
-  const shellRegions = createExtremityShellRegions();
-  const regionBoxes = shellRegions.map(
-    ({ region }) => new THREE.Box3(region.opts.min, region.opts.max),
-  );
   const geoBox = new THREE.Box3();
+  // Limb surfaces under the wrist and ankle bands (they size the bands)
+  const wristBandPts: Record<Side, number[]> = { L: [], R: [] };
+  const ankleBandPts: Record<Side, number[]> = { L: [], R: [] };
+  const collectBandPoints = (geo: THREE.BufferGeometry, out: Record<Side, number[]>, keep: (x: number, y: number, z: number) => boolean) => {
+    const p = geo.attributes.position as THREE.BufferAttribute;
+    const add = (x: number, y: number, z: number) => {
+      if (keep(x, y, z)) out[x >= 0 ? 'L' : 'R'].push(x, y, z);
+    };
+    for (let i = 0; i < p.count; i++) add(p.getX(i), p.getY(i), p.getZ(i));
+    // Long simplified triangles can cross the band with no corner inside it: sample their edges
+    const index = geo.index;
+    if (!index) return;
+    for (let t = 0; t < index.count; t += 3) {
+      for (let e = 0; e < 3; e++) {
+        const a = index.getX(t + e);
+        const b = index.getX(t + ((e + 1) % 3));
+        for (let k = 1; k < 4; k++) {
+          const f = k / 4;
+          add(
+            p.getX(a) + (p.getX(b) - p.getX(a)) * f,
+            p.getY(a) + (p.getY(b) - p.getY(a)) * f,
+            p.getZ(a) + (p.getZ(b) - p.getZ(a)) * f,
+          );
+        }
+      }
+    }
+  };
+  const nearPlane = (dist: (x: number, y: number, z: number) => number, lo: number, hi: number) =>
+    (x: number, y: number, z: number) => {
+      const d = dist(x, y, z);
+      return d > lo && d < hi;
+    };
+  /** Cuts the part of a mesh past a plane (positive distance) away */
+  const clipPast = (geo: THREE.BufferGeometry, dist: (x: number, y: number, z: number) => number) => {
+    const p = geo.attributes.position as THREE.BufferAttribute;
+    let crosses = false;
+    for (let i = 0; i < p.count && !crosses; i++) crosses = dist(p.getX(i), p.getY(i), p.getZ(i)) > 0;
+    if (!crosses || !geo.index) return geo;
+    const { negGeo } = clipGeometryByDistance(geo, dist, { keepNeg: true, keepPos: false, seamDarken: 1 });
+    geo.dispose();
+    return negGeo;
+  };
   // Body core under the muscles
   const coreRegion = createBodyCoreRegion();
   const coreBox = new THREE.Box3(coreRegion.opts.min, coreRegion.opts.max);
@@ -1293,7 +1495,7 @@ export async function loadRealMuscleHumanoid(
   for (const src of srcMeshes) {
     const rawName = src.name || src.parent?.name || '';
     const normName = rawName.toLowerCase();
-    if (SKIP_MESHES.has(normName)) continue;
+    if (SKIP_MESHES.has(normName) || isHandOrFootIntrinsic(normName)) continue;
 
     const subCls = classifySubMuscleName(rawName);
     const isZone = subCls === 'headShell' || subCls === 'tendon' || subCls === 'deep';
@@ -1315,15 +1517,34 @@ export async function loadRealMuscleHumanoid(
     }
     baseGeo.applyMatrix4(src.matrixWorld);
 
-    geoBox.setFromBufferAttribute(baseGeo.attributes.position as THREE.BufferAttribute);
-    shellRegions.forEach(({ region }, i) => {
-      if (geoBox.intersectsBox(regionBoxes[i])) region.addGeometry(baseGeo);
-    });
     if (subCls === 'headShell') {
       // The thin facial & scalp muscles are replaced by the smooth silhouette head
       baseGeo.dispose();
       continue;
     }
+    // Long tendons end in the wrist and ankle bands: the smooth hands and feet replace them
+    if (parentCls === 'forearms') {
+      const clipped = clipPast(baseGeo, pastWrist);
+      if (!clipped) continue;
+      baseGeo = clipped;
+    } else if (parentCls === 'calves' && normName !== 'calcaneal-tendon') {
+      const clipped = clipPast(baseGeo, pastAnkle);
+      if (!clipped) continue;
+      baseGeo = clipped;
+    }
+    bulkUp(baseGeo, parentCls);
+    if (parentCls === 'forearms') {
+      collectBandPoints(baseGeo, wristBandPts, nearPlane(pastWrist, WRIST_BAND_OFFSET - WRIST_CLIP - WRIST_BAND_HALF, 0.001));
+    } else if (parentCls === 'calves' && normName !== 'calcaneal-tendon') {
+      // The Achilles tendon runs behind the band, free to follow the heel
+      collectBandPoints(
+        baseGeo,
+        ankleBandPts,
+        nearPlane(pastAnkle, ANKLE_CLIP - ANKLE_BAND_OFFSET - ANKLE_BAND_HALF, ANKLE_CLIP - ANKLE_BAND_OFFSET + ANKLE_BAND_HALF),
+      );
+    }
+
+    geoBox.setFromBufferAttribute(baseGeo.attributes.position as THREE.BufferAttribute);
     if (CORE_SOURCE_CLASSES.has(parentCls) && geoBox.intersectsBox(coreBox)) {
       coreRegion.addGeometry(baseGeo);
     }
@@ -1517,25 +1738,163 @@ export async function loadRealMuscleHumanoid(
     head.bind(skeleton, restBindMatrix);
     skinnedGroup.add(head);
   }
-  for (const { region, weightCls } of shellRegions) {
-    const shellGeo = region.build();
-    if (!shellGeo) continue;
-    disposableGeos.push(shellGeo);
-    applySkinAttributes(shellGeo, 'extremity-shell', weightCls);
-    const shell = new THREE.SkinnedMesh(shellGeo, extremityMat);
-    shell.name = 'extremity-shell';
-    shell.castShadow = true;
-    shell.receiveShadow = true;
-    shell.frustumCulled = false;
-    shell.bind(skeleton, restBindMatrix);
-    skinnedGroup.add(shell);
+
+  const addSkinned = (geo: THREE.BufferGeometry, name: string, mat: THREE.Material, castShadow = true) => {
+    disposableGeos.push(geo);
+    const mesh = new THREE.SkinnedMesh(geo, mat);
+    mesh.name = name;
+    mesh.castShadow = castShadow;
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    mesh.bind(skeleton, restBindMatrix);
+    skinnedGroup.add(mesh);
+    return mesh;
+  };
+  const rigidSkin = (geo: THREE.BufferGeometry, bone: BoneKey) => {
+    const n = geo.attributes.position.count;
+    const idx = new Uint16Array(n * 4);
+    const w = new Float32Array(n * 4);
+    for (let i = 0; i < n; i++) {
+      idx[i * 4] = BONE_IDX[bone];
+      w[i * 4] = 1;
+    }
+    geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(idx, 4));
+    geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(w, 4));
+    return geo;
+  };
+  /** Joint ball inside a band: as large as fits, centred on the pivot */
+  const ballInside = (b: BandShape, pivot: THREE.Vector3, offset: number, cap: number) => {
+    const c = b.centre.clone().sub(pivot).addScaledVector(b.axis, -offset);
+    return {
+      rLateral: Math.min(cap * 1.15, b.r1 - Math.abs(c.dot(b.e1)) - 0.012),
+      rBend: Math.min(cap, b.r2 - Math.abs(c.dot(b.e2)) - 0.012),
+    };
+  };
+
+  // Smooth hands, each in a white band round the end of the forearm muscles
+  const wristBands = {} as Record<Side, BandShape>;
+  for (const side of SIDES) {
+    const pivot = BASE_BONE_GLB[`wrist${side}`];
+    wristBands[side] = fitBand(
+      wristBandPts[side], pivot, FOREARM[side].axis, HAND_KIN[side].n,
+      WRIST_BAND_OFFSET, WRIST_BAND_HALF, 0.006, 0.22,
+    );
+    const band = buildBand(wristBands[side]);
+    if (band) addSkinned(rigidSkin(band, boneName.twist(side, TWIST_SEGMENTS) as BoneKey), 'wrist-band', tendonMat);
+  }
+  const handGeos: Partial<Record<Side, THREE.BufferGeometry>> = {};
+  const handL = buildHand(HAND_KIN.L, ballInside(wristBands.L, BASE_BONE_GLB.wristL, WRIST_BAND_OFFSET, 0.07));
+  if (handL) {
+    handGeos.L = handL;
+    handGeos.R = mirrorGeometry(handL);
+    for (const side of SIDES) {
+      const geo = handGeos[side]!;
+      handWeights(geo, HAND_KIN[side], boneIndexOf, BONE_IDX[`wrist${side}`]);
+      smoothSkinWeights(geo, BONE_NAMES.length, 12);
+      addSkinned(geo, 'hand', extremityMat);
+    }
+  }
+
+  // Smooth feet below a white ankle band, and the ankle bones (malleoli) on the shin
+  const ankleBands = {} as Record<Side, BandShape>;
+  for (const side of SIDES) {
+    const pivot = BASE_BONE_GLB[`ankle${side}`];
+    ankleBands[side] = fitBand(
+      ankleBandPts[side], pivot, SHIN[side], new THREE.Vector3(0, 0, 1),
+      -ANKLE_BAND_OFFSET, ANKLE_BAND_HALF, 0.006, 0.3,
+    );
+    const band = buildBand(ankleBands[side]);
+    if (band) addSkinned(rigidSkin(band, `knee${side}`), 'ankle-band', tendonMat);
+    const malleoli = buildMalleoli(side);
+    if (malleoli) addSkinned(rigidSkin(malleoli, `knee${side}`), 'malleoli', extremityMat);
+  }
+  const footL = buildFoot(
+    'L',
+    BASE_BONE_GLB.ankleL,
+    ballInside(ankleBands.L, BASE_BONE_GLB.ankleL, -ANKLE_BAND_OFFSET, 0.095),
+    GLB_MIN_Y,
+  );
+  if (footL) {
+    addSkinned(rigidSkin(footL, 'ankleL'), 'foot', extremityMat);
+    addSkinned(rigidSkin(mirrorGeometry(footL), 'ankleR'), 'foot', extremityMat);
+  }
+
+  // Skeleton inside the muscles: fills the gaps between them like the real bones
+  const boneMat = trackMat(
+    new THREE.MeshPhysicalMaterial({
+      color: FIGURE_PALETTE.studio.bone,
+      roughness: 0.5,
+      metalness: 0.0,
+      clearcoat: 0.25,
+      clearcoatRoughness: 0.45,
+    }),
+  );
+  if (bonesGltf) {
+    bonesGltf.scene.updateMatrixWorld(true);
+    const parts: THREE.BufferGeometry[] = [];
+    bonesGltf.scene.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const name = (mesh.name || mesh.parent?.name || '').toLowerCase();
+      let geo: THREE.BufferGeometry | null = new THREE.BufferGeometry();
+      geo.setAttribute('position', deinterleaveVec3(mesh.geometry.attributes.position));
+      if (mesh.geometry.index) geo.setIndex(Array.from(mesh.geometry.index.array));
+      geo.applyMatrix4(mesh.matrixWorld);
+      mesh.geometry.dispose();
+      // The ends of the shin and forearm bones stay inside the ankle and wrist bands: the smooth
+      // feet and hands (which bend away from them) take over below
+      // (the forearm bones and the fibula stop short of them: between the tendons they would
+      // show as slivers that taper into the band)
+      if (/tibia/.test(name)) geo = clipPast(geo, pastAnkle);
+      else if (/fibula/.test(name)) geo = clipPast(geo, (x, y, z) => pastAnkle(x, y, z) + 0.2);
+      else if (/radius|ulna/.test(name)) geo = clipPast(geo, (x, y, z) => pastWrist(x, y, z) + 0.16);
+      // Only the inner collarbone shows: the shoulder muscles part over the outer end when the
+      // arm swings forward, and the bone would stick out of the gap
+      else if (/clavicle/.test(name)) geo = clipPast(geo, (x) => Math.abs(x) - CLAVICLE_SHOWN);
+      if (!geo) return;
+      geo.computeVertexNormals();
+      // The bulked-up muscles would bury the bones that lie just under the skin. Others sink:
+      // the forearm bones would show as slivers between the tendons, and the head of the upper
+      // arm bone would peek out of the armpit with the arm overhead
+      const prominence: ((y: number) => number) | null = /clavicle/.test(name)
+        ? () => 0.02
+        : /sternum|xiphoid/.test(name)
+          ? () => 0.016
+          : /radius|ulna/.test(name)
+            ? () => -0.012
+            : /humerus/.test(name)
+              ? (y) => -0.03 * smoothstep(1.62, 1.9, y)
+              : null;
+      if (prominence) {
+        const pp = geo.attributes.position as THREE.BufferAttribute;
+        const nn = geo.attributes.normal as THREE.BufferAttribute;
+        for (let i = 0; i < pp.count; i++) {
+          const d = prominence(pp.getY(i));
+          pp.setXYZ(i, pp.getX(i) + nn.getX(i) * d, pp.getY(i) + nn.getY(i) * d, pp.getZ(i) + nn.getZ(i) * d);
+        }
+      }
+      const p = geo.attributes.position as THREE.BufferAttribute;
+      const idx = new Uint16Array(p.count * 4);
+      const w = new Float32Array(p.count * 4);
+      for (let i = 0; i < p.count; i++) {
+        skeletonVertexWeights(name, p.getX(i), p.getY(i), p.getZ(i), tmpIdx, tmpW);
+        idx.set(tmpIdx, i * 4);
+        w.set(tmpW, i * 4);
+      }
+      geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(idx, 4));
+      geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(w, 4));
+      parts.push(geo);
+    });
+    const merged = parts.length ? mergeGeometries(parts) : null;
+    parts.forEach((g) => g.dispose());
+    if (merged) addSkinned(merged, 'skeleton', boneMat).userData.noProbe = true;
   }
 
   // Floor-contact probes: extremes of the rest geometry each bone (mostly) drives, in bone space
   const probeCollectors = BONE_NAMES.map(() => extremePointsCollector(48));
   skinnedGroup.children.forEach((child) => {
     const mesh = child as THREE.SkinnedMesh;
-    if (!mesh.isSkinnedMesh) return;
+    if (!mesh.isSkinnedMesh || mesh.userData.noProbe) return;
     const p = mesh.geometry.attributes.position as THREE.BufferAttribute;
     const si = mesh.geometry.attributes.skinIndex as THREE.BufferAttribute;
     const sw = mesh.geometry.attributes.skinWeight as THREE.BufferAttribute;
@@ -1549,11 +1908,46 @@ export async function loadRealMuscleHumanoid(
       probeCollectors[bone].add(p.getX(i) - rest.x, p.getY(i) - rest.y, p.getZ(i) - rest.z);
     }
   });
+  // A hand rests on its palm and flat fingers: fold them into the wrist's probes
+  for (const side of SIDES) {
+    const geo = handGeos[side];
+    if (!geo) continue;
+    const w = BASE_BONE_GLB[`wrist${side}`];
+    const collector = probeCollectors[BONE_IDX[`wrist${side}`]];
+    poseHandPoints(geo, HAND_KIN[side], GRIP_FLOOR, boneIndexOf, (x, y, z) => collector.add(x - w.x, y - w.y, z - w.z));
+  }
   const contactProbes: ContactProbes = {};
-  BONE_NAMES.forEach((name, i) => {
-    const pts = probeCollectors[i].result();
+  for (const name of Object.keys(BASE_BONE_GLB) as BaseBoneKey[]) {
+    const pts = probeCollectors[BONE_IDX[name]].result();
     if (pts) contactProbes[name] = pts;
-  });
+  }
+
+  // Forearm twist and finger pose
+  const hands: HandPoser = {
+    state: { pronL: 0, pronR: 0, gripL: GRIP_RELAXED, gripR: GRIP_RELAXED },
+    apply: () => {
+      const st = hands.state;
+      for (const side of SIDES) {
+        const pron = side === 'L' ? st.pronL : st.pronR;
+        const grip = THREE.MathUtils.clamp(side === 'L' ? st.gripL : st.gripR, 0, GRIP_FIST);
+        // Pronation turns the palm towards the body: about elbow → wrist, positive on the left
+        const step = ((side === 'L' ? 1 : -1) * pron) / TWIST_SEGMENTS;
+        for (let k = 1; k <= TWIST_SEGMENTS; k++) {
+          bones[boneName.twist(side, k) as BoneKey].quaternion.setFromAxisAngle(FOREARM[side].axis, step);
+        }
+        for (const d of DIGITS) {
+          for (let j = 1; j <= 3; j++) {
+            digitRotation(HAND_KIN[side].digits[d], j - 1, grip, bones[boneName.digit(d, side, j) as BoneKey].quaternion);
+          }
+        }
+      }
+    },
+    grip: {
+      L: { centre: HAND_KIN.L.gripCentre.clone(), across: HAND_KIN.L.a.clone(), palm: HAND_KIN.L.n.clone() },
+      R: { centre: HAND_KIN.R.gripCentre.clone(), across: HAND_KIN.R.a.clone(), palm: HAND_KIN.R.n.clone() },
+    },
+  };
+  hands.apply();
 
   // World anchor points attached directly to bones for floating labels & neon point light
   const muscleAnchors = {} as Record<SubMuscleId, THREE.Object3D>;
@@ -1635,6 +2029,7 @@ export async function loadRealMuscleHumanoid(
     muscleAnchors,
     highlightUniforms,
     contactProbes,
+    hands,
     applyPalette: (theme) => {
       const pal = FIGURE_PALETTE[theme];
       for (const id of ALL_SUB_MUSCLE_IDS) muscleMaterials[id].color.setHex(pal.muscle);
@@ -1642,6 +2037,7 @@ export async function loadRealMuscleHumanoid(
       tendonMat.color.setHex(pal.tendon);
       innerCoreMat.color.setHex(pal.core);
       extremityMat.color.setHex(pal.extremity);
+      boneMat.color.setHex(pal.bone);
     },
     dispose: () => {
       disposableGeos.forEach((g) => g.dispose());

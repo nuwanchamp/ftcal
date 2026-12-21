@@ -107,60 +107,111 @@ export class SkinWeightField {
       normalize(out);
     }
 
-    // Laplacian smoothing over the mesh edges
-    if (smoothIterations > 0 && geo.index) {
-      const { offsets, neighbors } = adjacency(geo.index, count);
-      let next = new Float32Array(count * B);
-      for (let it = 0; it < smoothIterations; it++) {
-        for (let v = 0; v < count; v++) {
-          const n0 = offsets[v];
-          const n1 = offsets[v + 1];
-          const base = v * B;
-          if (n1 === n0) {
-            for (let b = 0; b < B; b++) next[base + b] = dense[base + b];
-            continue;
-          }
-          const inv = 0.5 / (n1 - n0);
-          for (let b = 0; b < B; b++) next[base + b] = dense[base + b] * 0.5;
-          for (let e = n0; e < n1; e++) {
-            const nb = neighbors[e] * B;
-            for (let b = 0; b < B; b++) next[base + b] += dense[nb + b] * inv;
-          }
-        }
-        const tmp = dense;
-        dense = next;
-        next = tmp;
-      }
-    }
-
-    // Keep the 4 strongest influences
-    const skinIndex = new Uint16Array(count * 4);
-    const skinWeight = new Float32Array(count * 4);
-    for (let v = 0; v < count; v++) {
-      const base = v * B;
-      const top = [-1, -1, -1, -1];
-      for (let b = 0; b < B; b++) {
-        const w = dense[base + b];
-        if (w <= 0) continue;
-        for (let t = 0; t < 4; t++) {
-          if (top[t] < 0 || w > dense[base + top[t]]) {
-            for (let u = 3; u > t; u--) top[u] = top[u - 1];
-            top[t] = b;
-            break;
-          }
-        }
-      }
-      let sum = 0;
-      for (let t = 0; t < 4; t++) if (top[t] >= 0) sum += dense[base + top[t]];
-      for (let t = 0; t < 4; t++) {
-        skinIndex[v * 4 + t] = top[t] >= 0 ? top[t] : 0;
-        skinWeight[v * 4 + t] = top[t] >= 0 && sum > 0 ? dense[base + top[t]] / sum : 0;
-      }
-      if (sum <= 0) skinWeight[v * 4] = 1;
-    }
-    geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndex, 4));
-    geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeight, 4));
+    if (smoothIterations > 0 && geo.index) dense = smoothDense(dense, B, geo.index, count, smoothIterations);
+    writeTop4(geo, dense, B, count);
   }
+}
+
+/**
+ * Smooths a mesh's existing skin weights over its edges, so bone influences blend across the
+ * surface instead of switching between neighbouring vertices.
+ */
+export function smoothSkinWeights(geo: THREE.BufferGeometry, boneCount: number, iterations: number): void {
+  const si = geo.attributes.skinIndex as THREE.BufferAttribute;
+  const sw = geo.attributes.skinWeight as THREE.BufferAttribute;
+  if (!si || !sw || !geo.index) return;
+  const count = si.count;
+  // Work on the bones this mesh uses only
+  const compact = new Int32Array(boneCount).fill(-1);
+  const used: number[] = [];
+  for (let v = 0; v < count; v++) {
+    for (let k = 0; k < 4; k++) {
+      const b = si.getComponent(v, k);
+      if (sw.getComponent(v, k) > 0 && compact[b] < 0) {
+        compact[b] = used.length;
+        used.push(b);
+      }
+    }
+  }
+  const B = used.length;
+  let dense = new Float32Array(count * B);
+  for (let v = 0; v < count; v++) {
+    for (let k = 0; k < 4; k++) {
+      const w = sw.getComponent(v, k);
+      if (w > 0) dense[v * B + compact[si.getComponent(v, k)]] += w;
+    }
+  }
+  dense = smoothDense(dense, B, geo.index, count, iterations);
+  writeTop4(geo, dense, B, count, used);
+}
+
+/** Laplacian smoothing of dense per-vertex weight vectors over the mesh edges */
+function smoothDense(
+  dense: Float32Array<ArrayBuffer>,
+  B: number,
+  index: THREE.BufferAttribute,
+  count: number,
+  iterations: number,
+): Float32Array<ArrayBuffer> {
+  const { offsets, neighbors } = adjacency(index, count);
+  let next = new Float32Array(count * B);
+  for (let it = 0; it < iterations; it++) {
+    for (let v = 0; v < count; v++) {
+      const n0 = offsets[v];
+      const n1 = offsets[v + 1];
+      const base = v * B;
+      if (n1 === n0) {
+        for (let b = 0; b < B; b++) next[base + b] = dense[base + b];
+        continue;
+      }
+      const inv = 0.5 / (n1 - n0);
+      for (let b = 0; b < B; b++) next[base + b] = dense[base + b] * 0.5;
+      for (let e = n0; e < n1; e++) {
+        const nb = neighbors[e] * B;
+        for (let b = 0; b < B; b++) next[base + b] += dense[nb + b] * inv;
+      }
+    }
+    const tmp = dense;
+    dense = next;
+    next = tmp;
+  }
+  return dense;
+}
+
+/** Writes the 4 strongest influences of dense weight vectors as skinIndex / skinWeight */
+function writeTop4(
+  geo: THREE.BufferGeometry,
+  dense: Float32Array<ArrayBuffer>,
+  B: number,
+  count: number,
+  boneOf?: number[],
+): void {
+  const skinIndex = new Uint16Array(count * 4);
+  const skinWeight = new Float32Array(count * 4);
+  for (let v = 0; v < count; v++) {
+    const base = v * B;
+    const top = [-1, -1, -1, -1];
+    for (let b = 0; b < B; b++) {
+      const w = dense[base + b];
+      if (w <= 0) continue;
+      for (let t = 0; t < 4; t++) {
+        if (top[t] < 0 || w > dense[base + top[t]]) {
+          for (let u = 3; u > t; u--) top[u] = top[u - 1];
+          top[t] = b;
+          break;
+        }
+      }
+    }
+    let sum = 0;
+    for (let t = 0; t < 4; t++) if (top[t] >= 0) sum += dense[base + top[t]];
+    for (let t = 0; t < 4; t++) {
+      skinIndex[v * 4 + t] = top[t] >= 0 ? (boneOf ? boneOf[top[t]] : top[t]) : 0;
+      skinWeight[v * 4 + t] = top[t] >= 0 && sum > 0 ? dense[base + top[t]] / sum : 0;
+    }
+    if (sum <= 0) skinWeight[v * 4] = 1;
+  }
+  geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndex, 4));
+  geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeight, 4));
 }
 
 function normalize(w: Float32Array) {
