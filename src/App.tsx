@@ -51,6 +51,7 @@ export default function App() {
   const [activeExercise, setActiveExercise] = useState<Exercise | null>(null);
   const [stance, setStance] = useState<StancePreset>('flex');
   const [studioTheme, setStudioTheme] = useState<StudioTheme>('studio');
+  const onLightBackdrop = studioTheme === 'studio';
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('hero');
   const [cameraRequest, setCameraRequest] = useState<CameraRequest | null>(null);
 
@@ -264,7 +265,9 @@ export default function App() {
             setActiveExercise(null);
             applyCameraPreset('hero');
           }}
-          className="pointer-events-auto whitespace-nowrap shrink-0 font-display text-lg font-semibold tracking-tight text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.5)] transition-opacity hover:opacity-85"
+          className={`pointer-events-auto whitespace-nowrap shrink-0 font-display text-lg font-semibold tracking-tight transition-opacity hover:opacity-85 ${
+            onLightBackdrop ? 'text-[#1c1f23]' : 'text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.5)]'
+          }`}
         >
           Vecta Form
         </button>
@@ -283,10 +286,14 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => handleNavClick(item.id)}
-                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors drop-shadow-[0_1px_4px_rgba(0,0,0,0.45)] ${
-                  isActive
-                    ? 'border-b-2 border-[#c8ff00] text-white'
-                    : 'border-b-2 border-transparent text-[#dce2e8] hover:text-white'
+                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                  onLightBackdrop
+                    ? isActive
+                      ? 'border-b-2 border-[#c41f17] text-[#1c1f23]'
+                      : 'border-b-2 border-transparent text-[#5b626b] hover:text-[#1c1f23]'
+                    : isActive
+                      ? 'border-b-2 border-[#c8ff00] text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.45)]'
+                      : 'border-b-2 border-transparent text-[#dce2e8] drop-shadow-[0_1px_4px_rgba(0,0,0,0.45)] hover:text-white'
                 }`}
               >
                 {item.label}
@@ -307,7 +314,11 @@ export default function App() {
 
       {/* Quiet bottom-left context hint on desktop (hidden when dock collapsed or drawer covers) */}
       {!dockCollapsed && (
-        <div className="pointer-events-none fixed left-5 top-16 z-10 hidden text-xs text-white/75 drop-shadow-[0_1px_4px_rgba(0,0,0,0.55)] md:block">
+        <div
+          className={`pointer-events-none fixed left-5 top-16 z-10 hidden text-xs md:block ${
+            onLightBackdrop ? 'text-[#4a5058]' : 'text-white/75 drop-shadow-[0_1px_4px_rgba(0,0,0,0.55)]'
+          }`}
+        >
           {activeMuscleLabel}
         </div>
       )}

@@ -1,9 +1,15 @@
 import * as THREE from 'three';
 import type { EquipmentType } from '../types/anatomy';
+import { DECLINE_BOX_HEIGHT, type SupportSpec } from './groundContact';
+
+/** Height of the exercise mat's top surface (m) */
+export const MAT_TOP = 0.016;
 
 export interface EquipmentRig {
   group: THREE.Group;
   setActive: (type: EquipmentType) => void;
+  /** Show the extra apparatus an exercise's support needs (the decline push-up bench) */
+  setProp: (prop: SupportSpec['prop'] | null) => void;
   dispose: () => void;
 }
 
@@ -81,8 +87,8 @@ export function buildEquipmentRig(): EquipmentRig {
 
   // === 1. FLOOR MAT ===
   const floorGroup = new THREE.Group();
-  const matMesh = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.95, 0.016, 2.15)), matSurface);
-  matMesh.position.set(0, 0.008, 0);
+  const matMesh = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.95, MAT_TOP, 2.15)), matSurface);
+  matMesh.position.set(0, MAT_TOP / 2, 0);
   matMesh.receiveShadow = true;
   floorGroup.add(matMesh);
   // Subtle lime accent trim line along front & back edges
@@ -99,6 +105,30 @@ export function buildEquipmentRig(): EquipmentRig {
     floorGroup.add(trim);
   }
   group.add(floorGroup);
+
+  // Padded bench under the toes for decline push-ups (top at MAT_TOP + DECLINE_BOX_HEIGHT)
+  const declineBox = new THREE.Group();
+  const boxW = 0.6;
+  const boxD = 0.26;
+  const padH = 0.035;
+  const baseH = DECLINE_BOX_HEIGHT - padH;
+  const boxZ = -0.935;
+  const boxBase = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(boxW, baseH, boxD)), steelMat);
+  boxBase.position.set(0, MAT_TOP + baseH / 2, boxZ);
+  const boxPad = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(boxW + 0.01, padH, boxD + 0.01)),
+    rubberMat,
+  );
+  boxPad.position.set(0, MAT_TOP + baseH + padH / 2, boxZ);
+  const boxTrim = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(boxW + 0.012, 0.012, 0.012)), trimMat);
+  boxTrim.position.set(0, MAT_TOP + baseH + 0.006, boxZ + boxD / 2 + 0.001);
+  for (const mesh of [boxBase, boxPad, boxTrim]) {
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    declineBox.add(mesh);
+  }
+  declineBox.visible = false;
+  group.add(declineBox);
 
   // === 2. PULL-UP BAR RIG (bar at y = 2.24m, z = 0) ===
   const pullupGroup = new THREE.Group();
@@ -166,6 +196,9 @@ export function buildEquipmentRig(): EquipmentRig {
   return {
     group,
     setActive,
+    setProp: (prop) => {
+      declineBox.visible = prop === 'declineBox';
+    },
     dispose: () => {
       geos.forEach((g) => g.dispose());
       mats.forEach((m) => m.dispose());

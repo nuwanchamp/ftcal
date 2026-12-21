@@ -172,11 +172,12 @@ export function createAnatomyTextures(maxAnisotropy: number): AnatomyTextureSet 
     return tex;
   };
 
+  // Clean white medical-atlas cyclorama
   const studioBackdropStudio = makeBackdrop(
-    '#52575d',
-    '#6d7379',
-    '#383d42',
-    'rgba(186, 192, 198, 0.42)',
+    '#eeeeee',
+    '#f7f7f7',
+    '#dedede',
+    'rgba(255, 255, 255, 0.55)',
   );
 
   const studioBackdropObsidian = makeBackdrop(
