@@ -129,7 +129,7 @@ export const FIGURE_PALETTE = {
     muscle: 0x3d444d,
     deep: 0x252a30,
     tendon: 0x737a72,
-    core: 0x181b1f,
+    core: 0x2b3036,
     extremity: 0x2c3137,
     bone: 0x5f5c55,
   },
@@ -1133,7 +1133,7 @@ const CORE_SOURCE_CLASSES = new Set<MuscleId | NonMuscleZone>([
 ]);
 
 /**
- * Body core from the neck to the top of the thighs, ~7 mm beneath the muscles. The muscle
+ * Body core from the neck to the top of the thighs, ~1.5 cm beneath the muscles. The muscle
  * meshes are separate shells with gaps between them (sacrum, pelvic floor, groin, sternum,
  * linea alba); the core closes them so nothing is see-through, and only shows inside them.
  */
@@ -1155,7 +1155,7 @@ const BODY_CORE_OPTIONS: CoreOptions = {
       0.085,
       smoothstep(-0.48, -0.3, y) * (1 - smoothstep(0.25, 0.45, y)) * (1 - smoothstep(0.3, 0.42, Math.abs(x))),
     ),
-  inset: 0.025,
+  inset: 0.055,
   plugs: [
     // The upper arms close the shoulders (the arms themselves are not part of the core)
     ...[1, -1].map((side) =>
@@ -1544,13 +1544,14 @@ export async function loadRealMuscleHumanoid(
       );
     }
 
+    if (normName === 'rectus-abdominis') {
+      tuckRectusUnderPecs(baseGeo);
+    }
+
+    // The core is sampled from the final muscle shapes, so it stays beneath them
     geoBox.setFromBufferAttribute(baseGeo.attributes.position as THREE.BufferAttribute);
     if (CORE_SOURCE_CLASSES.has(parentCls) && geoBox.intersectsBox(coreBox)) {
       coreRegion.addGeometry(baseGeo);
-    }
-
-    if (normName === 'rectus-abdominis') {
-      tuckRectusUnderPecs(baseGeo);
     }
 
     applySkinAttributes(baseGeo, rawName, parentCls);
@@ -1643,8 +1644,12 @@ export async function loadRealMuscleHumanoid(
   const innerCoreMat = trackMat(
     new THREE.MeshPhysicalMaterial({
       color: FIGURE_PALETTE.studio.core,
-      roughness: 0.95,
+      roughness: 0.9,
       metalness: 0.0,
+      // The same soft sheen as the muscles, so the gaps read as shade and not as holes
+      sheen: 0.2,
+      sheenRoughness: 0.8,
+      sheenColor: new THREE.Color(0xffffff),
     }),
   );
   const coreGeo = coreRegion.buildCore(BODY_CORE_OPTIONS);
