@@ -151,8 +151,11 @@ function bakeMuscleBelly(geo: THREE.BufferGeometry): void {
   geo.setAttribute('aBelly', new THREE.Float32BufferAttribute(out, 1));
 }
 
-/** `profile(t)` per vertex, t = 0..1 along the muscle's long axis (each body side on its own) */
-function bellyProfile(geo: THREE.BufferGeometry, profile: (t: number) => number): Float32Array {
+/**
+ * `profile(t)` per vertex, t = 0..1 along the muscle's long axis (each body side on its own).
+ * With `oriented`, t runs from the proximal end (towards the trunk, or up) to the distal end.
+ */
+function bellyProfile(geo: THREE.BufferGeometry, profile: (t: number) => number, oriented = false): Float32Array {
   const pos = geo.attributes.position as THREE.BufferAttribute;
   const n = pos.count;
   const out = new Float32Array(n).fill(1);
@@ -160,44 +163,146 @@ function bellyProfile(geo: THREE.BufferGeometry, profile: (t: number) => number)
   const left: number[] = [];
   const right: number[] = [];
   for (let i = 0; i < n; i++) (pos.getX(i) >= 0 ? left : right).push(i);
-  bakeBellyForSubset(pos, left, out, profile);
-  bakeBellyForSubset(pos, right, out, profile);
+  bakeBellyForSubset(pos, left, out, profile, oriented);
+  bakeBellyForSubset(pos, right, out, profile, oriented);
   return out;
 }
 
 /**
- * Moderate athletic build: how far (muscles.glb units, ~3.7 mm each 0.01) each muscle group's
- * belly is filled out along its surface normals. Tendon ends and attachments stay in place.
+ * Bulky athletic build: how far (muscles.glb units, ~2.7 mm each 0.01) each muscle's belly is
+ * filled out along its surface normals, and where along the muscle (0 = proximal end, 1 = distal
+ * end) the fullness peaks. Tendon ends and attachments stay in place. The superficial muscles that
+ * shape the figure get the most; the deep ones get less than the muscles over them, so they never
+ * show through.
  */
+interface BulkShape {
+  amount: number;
+  peak?: number;
+  /** Extra mask by rest position (muscles.glb units), 0..1 */
+  fade?: (x: number, y: number, z: number) => number;
+}
+
+/** Group defaults for muscles the table below does not name */
 const BULK: Partial<Record<MuscleId | NonMuscleZone, number>> = {
-  chest: 0.032,
-  delts: 0.034,
+  chest: 0.03,
+  delts: 0.03,
   biceps: 0.03,
   triceps: 0.03,
-  forearms: 0.018,
-  traps: 0.026,
-  lats: 0.022,
-  upperBack: 0.016,
-  lowerBack: 0.016,
-  abs: 0.014,
-  obliques: 0.012,
-  glutes: 0.028,
-  quads: 0.032,
-  hamstrings: 0.026,
-  calves: 0.026,
-  neck: 0.012,
+  forearms: 0.016,
+  traps: 0.03,
+  lats: 0.035,
+  upperBack: 0.02,
+  lowerBack: 0.012,
+  abs: 0.016,
+  obliques: 0.016,
+  glutes: 0.012,
+  quads: 0.03,
+  hamstrings: 0.035,
+  calves: 0.016,
+  neck: 0.01,
 };
 
-function bulkUp(geo: THREE.BufferGeometry, cls: MuscleId | NonMuscleZone): void {
-  const amount = BULK[cls];
-  if (!amount) return;
+const MUSCLE_BULK: Record<string, BulkShape> = {
+  // Shoulders, chest and arms
+  deltoid: { amount: 0.099, peak: 0.42 },
+  'pectoralis-major': { amount: 0.09, peak: 0.55 },
+  'biceps-brachii': { amount: 0.08, peak: 0.55 },
+  brachialis: { amount: 0.058, peak: 0.62 },
+  coracobrachialis: { amount: 0.025 },
+  // Deep under the pecs and the shoulder blade
+  subclavius: { amount: 0.013 },
+  subscapularis: { amount: 0.019 },
+  'triceps-brachii': { amount: 0.08, peak: 0.4 },
+  anconeus: { amount: 0.018 },
+  // Forearms: the bellies sit high, the tendons run down to the wrist band
+  brachioradialis: { amount: 0.07, peak: 0.28 },
+  'extensor-carpi-radialis-longus': { amount: 0.054, peak: 0.3 },
+  'extensor-carpi-radialis-brevis': { amount: 0.048, peak: 0.32 },
+  'extensor-digitorum': { amount: 0.048, peak: 0.32 },
+  'extensor-carpi-ulnaris': { amount: 0.045, peak: 0.32 },
+  'flexor-carpi-radialis': { amount: 0.051, peak: 0.3 },
+  'flexor-carpi-ulnaris': { amount: 0.051, peak: 0.3 },
+  'palmaris-longus': { amount: 0.042, peak: 0.3 },
+  'flexor-digitorum-superficialis': { amount: 0.048, peak: 0.32 },
+  'pronator-teres': { amount: 0.048, peak: 0.4 },
+  // Upper back and neck: traps and lats give the V-taper
+  trapezius: { amount: 0.08, peak: 0.3 },
+  'levator-scapulae': { amount: 0.048 },
+  // Not up into the armpit: there the lat is a thin free edge that a raised arm pulls out
+  'latissimus-dorsi': { amount: 0.075, peak: 0.5, fade: (_x, y) => 1 - smoothstep(1.42, 1.7, y) },
+  'teres-major': { amount: 0.06, peak: 0.5 },
+  'teres-minor': { amount: 0.048 },
+  infraspinatus: { amount: 0.067, peak: 0.45 },
+  supraspinatus: { amount: 0.025 },
+  'rhomboid-major': { amount: 0.025 },
+  'rhomboid-minor': { amount: 0.022 },
+  'serratus-posterior-superior': { amount: 0.013 },
+  sternocleidomastoid: { amount: 0.048, peak: 0.55 },
+  'splenius-capitis': { amount: 0.032 },
+  'splenius-cervicis': { amount: 0.02 },
+  'scalenus-anterior': { amount: 0.018 },
+  'scalenus-medius': { amount: 0.018 },
+  'scalenus-posterior': { amount: 0.018 },
+  // Trunk
+  'serratus-anterior': { amount: 0.045 },
+  'external-oblique': { amount: 0.035, peak: 0.45 },
+  'rectus-abdominis': { amount: 0.038 },
+  iliocostalis: { amount: 0.051 },
+  longissimus: { amount: 0.054 },
+  spinalis: { amount: 0.038 },
+  // Hips and thighs
+  'gluteus-maximus': { amount: 0.083, peak: 0.45 },
+  'gluteus-medius': { amount: 0.064, peak: 0.4 },
+  'tensor-fasciae-latae': { amount: 0.048 },
+  'rectus-femoris': { amount: 0.075, peak: 0.42 },
+  'vastus-lateralis': { amount: 0.085, peak: 0.45 },
+  'vastus-medialis': { amount: 0.074, peak: 0.68 },
+  'vastus-intermedius': { amount: 0.033 },
+  sartorius: { amount: 0.035 },
+  gracilis: { amount: 0.042 },
+  'adductor-longus': { amount: 0.058, peak: 0.35 },
+  'adductor-magnus': { amount: 0.064, peak: 0.4 },
+  'adductor-brevis': { amount: 0.025 },
+  'adductor-minimus': { amount: 0.025 },
+  pectineus: { amount: 0.03 },
+  'biceps-femoris': { amount: 0.077, peak: 0.45 },
+  semitendinosus: { amount: 0.067, peak: 0.4 },
+  semimembranosus: { amount: 0.074, peak: 0.55 },
+  // Lower legs: the calf bulges high, the shin muscles too
+  gastrocnemius: { amount: 0.098, peak: 0.32 },
+  soleus: { amount: 0.075, peak: 0.5 },
+  'tibialis-anterior': { amount: 0.058, peak: 0.3 },
+  'fibularis-longus': { amount: 0.048, peak: 0.3 },
+  'extensor-digitorum-longus': { amount: 0.035, peak: 0.3 },
+};
+
+/** Rounded bump from end to end of a muscle, highest at `peak` */
+function bellyBump(t: number, peak: number): number {
+  const u = clamp((t - 0.03) / 0.94, 0, 1);
+  const v = u < peak ? (0.5 * u) / peak : 0.5 + (0.5 * (u - peak)) / (1 - peak);
+  return Math.pow(Math.sin(Math.PI * v), 0.5);
+}
+
+/** How close to the midline bulk may push a vertex (GLB units) */
+const BULK_MIDLINE_GAP = 0.008;
+
+function bulkUp(geo: THREE.BufferGeometry, normName: string, cls: MuscleId | NonMuscleZone): void {
+  const shape = MUSCLE_BULK[normName] ?? (BULK[cls] ? { amount: BULK[cls]! } : null);
+  if (!shape) return;
+  const peak = shape.peak ?? 0.5;
   if (!geo.attributes.normal) geo.computeVertexNormals();
-  const mask = bellyProfile(geo, (t) => smoothstep(0.04, 0.32, t) * (1 - smoothstep(0.68, 0.96, t)));
+  const mask = bellyProfile(geo, (t) => bellyBump(t, peak), true);
   const pos = geo.attributes.position as THREE.BufferAttribute;
   const nrm = geo.attributes.normal as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
-    const d = amount * mask[i];
-    pos.setXYZ(i, pos.getX(i) + nrm.getX(i) * d, pos.getY(i) + nrm.getY(i) * d, pos.getZ(i) + nrm.getZ(i) * d);
+    const x = pos.getX(i);
+    const d = shape.amount * mask[i] * (shape.fade ? shape.fade(x, pos.getY(i), pos.getZ(i)) : 1);
+    // Never past the midline: a vertex rides the limb on its side of x = 0, so an inner thigh
+    // swelling across it would follow the other leg and stretch a sheet between them
+    const sx = Math.sign(x);
+    const keep = Math.min(Math.abs(x), BULK_MIDLINE_GAP);
+    const nx = sx !== 0 ? sx * Math.max(keep, sx * (x + nrm.getX(i) * d)) : x;
+    pos.setXYZ(i, nx, pos.getY(i) + nrm.getY(i) * d, pos.getZ(i) + nrm.getZ(i) * d);
   }
   pos.needsUpdate = true;
 }
@@ -207,6 +312,7 @@ function bakeBellyForSubset(
   ids: number[],
   out: Float32Array,
   profile: (t: number) => number,
+  oriented = false,
 ): void {
   const n = ids.length;
   if (n < 8) return;
@@ -233,6 +339,10 @@ function bakeBellyForSubset(
     const nz = xz * ax + yz * ay + zz * az;
     const len = Math.hypot(nx, ny, nz) || 1;
     ax = nx / len; ay = ny / len; az = nz / len;
+  }
+  // Distal is down the limbs and out along the arms: point the axis that way
+  if (oriented && ax * Math.sign(mx) * 0.6 - ay < 0) {
+    ax = -ax; ay = -ay; az = -az;
   }
   let tMin = Infinity, tMax = -Infinity;
   for (const i of ids) {
@@ -700,6 +810,13 @@ const BONE_NAMES: BoneKey[] = [];
 }
 const BONE_IDX = Object.fromEntries(BONE_NAMES.map((name, i) => [name, i])) as Record<BoneKey, number>;
 const boneIndexOf = (name: string) => BONE_IDX[name as BoneKey];
+/** Bones from the shoulders outwards */
+const ARM_BONE_INDICES = new Set(
+  BONE_NAMES.filter((key) => {
+    for (let k: BoneKey | null = key; k; k = BONE_PARENT[k]) if (k === 'shoulderL' || k === 'shoulderR') return true;
+    return false;
+  }).map((key) => BONE_IDX[key]),
+);
 
 /** Forearm axis per side: elbow → wrist */
 const FOREARM = Object.fromEntries(
@@ -1540,7 +1657,7 @@ export async function loadRealMuscleHumanoid(
       if (!clipped) continue;
       baseGeo = clipped;
     }
-    bulkUp(baseGeo, parentCls);
+    bulkUp(baseGeo, normName, parentCls);
     if (parentCls === 'forearms') {
       collectBandPoints(baseGeo, wristBandPts, nearPlane(pastWrist, WRIST_BAND_OFFSET - WRIST_CLIP - WRIST_BAND_HALF, 0.001));
     } else if (parentCls === 'calves' && normName !== 'calcaneal-tendon') {
@@ -1721,6 +1838,14 @@ export async function loadRealMuscleHumanoid(
     coreGeo.computeVertexNormals();
     disposableGeos.push(coreGeo);
     muscleWeights.transfer(coreGeo, 10);
+    // The core only bends with the trunk: near the armpit it would pick up shoulder weights from
+    // the lats and pecs, and a raised arm would pull a horn of it out of the side
+    const coreIdx = coreGeo.attributes.skinIndex as THREE.BufferAttribute;
+    for (let i = 0; i < coreIdx.count; i++) {
+      for (let c = 0; c < 4; c++) {
+        if (ARM_BONE_INDICES.has(coreIdx.getComponent(i, c))) coreIdx.setComponent(i, c, BONE_IDX.chest);
+      }
+    }
     const core = new THREE.SkinnedMesh(coreGeo, innerCoreMat);
     core.name = 'body-core';
     core.receiveShadow = true;

@@ -525,7 +525,7 @@ export function bakeAnatomicalCreviceAO(
         (x - avgX) * norm.getX(i) +
         (y - avgY) * norm.getY(i) +
         (z - avgZ) * norm.getZ(i);
-      ao = clamp(0.93 + curv * 14.0, 0.52, 1.05);
+      ao = clamp(0.93 + curv * 19.0, 0.5, 1.05);
     }
 
     // Subtle origin/insertion tendon darkening on limb bellies
