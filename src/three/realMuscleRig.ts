@@ -10,10 +10,15 @@ import {
   splitGeometryIntoSubHeads,
 } from './muscleDetail';
 import { extremePointsCollector, type ContactProbes } from './groundContact';
+import { SkinWeightField } from './skinTransfer';
 import {
   ellipsoidSdf,
+  meshSdf,
   ShellRegion,
+  smoothUnion,
   taperedCapsuleSdf,
+  type CoreOptions,
+  type Sdf,
   type ShellRegionOptions,
 } from './extremityShells';
 
@@ -72,7 +77,6 @@ export const FIGURE_PALETTE = {
   studio: {
     muscle: 0xb4b5b7,
     deep: 0xa3a4a6,
-    head: 0xb0b1b3,
     tendon: 0xeeeeec,
     core: 0x9c9ea1,
     extremity: 0x9e9fa1,
@@ -80,7 +84,6 @@ export const FIGURE_PALETTE = {
   obsidian: {
     muscle: 0x3d444d,
     deep: 0x252a30,
-    head: 0x20242a,
     tendon: 0x737a72,
     core: 0x181b1f,
     extremity: 0x2c3137,
@@ -186,7 +189,7 @@ const ALL_SUB_MUSCLE_IDS = Object.keys(SUB_MUSCLES) as SubMuscleId[];
 export function classifySubMuscleName(name: string): SubMuscleId | NonMuscleZone {
   const n = name.toLowerCase();
 
-  // Head / facial muscles -> sleek matte obsidian faceless mannequin shell
+  // Head / facial muscles -> not drawn; the smooth silhouette head replaces them
   if (
     /^(frontalis|occipitalis|epicranial|temporoparietalis|orbicularis|corrugator|procerus|nasalis|depressor-|levator-labii|zygomaticus|levator-anguli|risorius|buccinator|mentalis|masseter|temporalis|medial-pterygoid|lateral-pterygoid)/.test(
       n,
@@ -434,6 +437,8 @@ const SKIP_MESHES = new Set<string>([
   'diaphragm',
   'pectoralis-minor',
   'external-anal-sphincter',
+  // Thin sheet over the jaw and neck; the silhouette head and neck column replace it
+  'platysma',
 ]);
 
 /** Outer lateral X boundary of rectus-abdominis at height y (GLB units) */
@@ -572,7 +577,7 @@ function computeVertexWeights(
   cls: MuscleId | NonMuscleZone,
   x: number,
   y: number,
-  _z: number,
+  z: number,
   outIdx: [number, number, number, number],
   outW: [number, number, number, number],
 ): void {
@@ -610,9 +615,14 @@ function computeVertexWeights(
   const kn: BoneKey = isLeft ? 'kneeL' : 'kneeR';
   const ak: BoneKey = isLeft ? 'ankleL' : 'ankleR';
 
-  // Head shell (solid on head bone)
+  // Silhouette head: everything above the jaw line rides the head; its neck column blends
+  // chest -> neck -> head like the neck muscles around it
   if (cls === 'headShell') {
-    set1('head');
+    if (y >= 2.4) {
+      set2('neck', 'head', Math.max(smoothstep(2.45, 2.75, y), smoothstep(2.46, 2.54, y + 0.42 * z)));
+    } else {
+      set2('chest', 'neck', smoothstep(1.92, 2.28, y));
+    }
     return;
   }
 
@@ -660,10 +670,11 @@ function computeVertexWeights(
     return;
   }
 
-  // Biceps & Triceps -> upper arm blending softly into elbow at crease
+  // Biceps & Triceps -> upper arm; their tendons below the elbow (y ≈ 1.0) ride with the
+  // forearm over a short blend, so a bent elbow never leaves a tendon tip sticking out
   if (cls === 'biceps' || cls === 'triceps') {
     if (y < 1.15) {
-      set2(sh, el, smoothstep(1.18, 0.78, y) * 0.55);
+      set2(sh, el, smoothstep(1.12, 0.92, y));
     } else if (y > 1.98 && ax < 0.72) {
       set2('chest', sh, smoothstep(0.54, 0.74, ax));
     } else {
@@ -845,6 +856,173 @@ function createExtremityShellRegions(): Array<{ region: ShellRegion; weightCls: 
   return out;
 }
 
+/** Ellipsoid tilted about the X axis by `tilt` radians (top leaning back for positive tilt). */
+function tiltedEllipsoidSdf(
+  center: [number, number, number],
+  radii: [number, number, number],
+  tilt: number,
+): Sdf {
+  const local = ellipsoidSdf(0, 0, 0, radii[0], radii[1], radii[2]);
+  const c = Math.cos(tilt);
+  const s = Math.sin(tilt);
+  return (x, y, z) => {
+    const py = y - center[1];
+    const pz = z - center[2];
+    return local(x - center[0], c * py + s * pz, -s * py + c * pz);
+  };
+}
+
+/**
+ * Solid lofted along +y through horizontal cross-sections. Each knot is
+ * [y, half-width, front z, back z, egg]: the section spans back z..front z, is a rounded
+ * superellipse (flat-fronted like a face) and is `egg` times wider towards the back.
+ * The knots are resampled finely and smoothed so the surface has no creases.
+ */
+function loftSdf(knots: Array<[number, number, number, number, number]>, power = 2.6): Sdf {
+  const STEP = 0.005;
+  const y0 = knots[0][0];
+  const y1 = knots[knots.length - 1][0];
+  const n = Math.ceil((y1 - y0) / STEP) + 1;
+  const cols = [1, 2, 3, 4].map((c) => {
+    const col = new Float32Array(n);
+    let seg = 0;
+    for (let i = 0; i < n; i++) {
+      const y = Math.min(y1, y0 + i * STEP);
+      while (seg < knots.length - 2 && y > knots[seg + 1][0]) seg++;
+      const [ya, yb] = [knots[seg][0], knots[seg + 1][0]];
+      col[i] = THREE.MathUtils.lerp(knots[seg][c], knots[seg + 1][c], (y - ya) / (yb - ya));
+    }
+    // Box-filter a few times (≈ cubic B-spline) to round off the knots
+    const tmp = new Float32Array(n);
+    for (let pass = 0; pass < 4; pass++) {
+      for (let i = 0; i < n; i++) {
+        let sum = 0;
+        for (let o = -3; o <= 3; o++) sum += col[Math.min(n - 1, Math.max(0, i + o))];
+        tmp[i] = sum / 7;
+      }
+      col.set(tmp);
+    }
+    return col;
+  });
+  const [halfW, front, back, egg] = cols;
+  return (x, y, z) => {
+    const fi = THREE.MathUtils.clamp((y - y0) / STEP, 0, n - 1);
+    const i = Math.min(n - 2, Math.floor(fi));
+    const f = fi - i;
+    const a = halfW[i] + (halfW[i + 1] - halfW[i]) * f;
+    const zf = front[i] + (front[i + 1] - front[i]) * f;
+    const zb = back[i] + (back[i + 1] - back[i]) * f;
+    const e = egg[i] + (egg[i + 1] - egg[i]) * f;
+    const b = (zf - zb) * 0.5;
+    const t = (z - (zf + zb) * 0.5) / b;
+    const w = a * (1 - e * THREE.MathUtils.clamp(t, -1, 1));
+    const norm = Math.pow(Math.pow(Math.abs(x / w), power) + Math.pow(Math.abs(t), power), 1 / power);
+    return Math.max((norm - 1) * Math.min(w, b), y0 - y, y - y1);
+  };
+}
+
+/**
+ * Smooth, featureless "silhouette" head (mannequin style) sized to the real scalp and facial
+ * muscles it replaces: a lofted skull and face with a tapering jaw, a soft nose and ears,
+ * plus a neck column just beneath the neck muscles so no light shows between them.
+ */
+function buildSilhouetteHead(): THREE.BufferGeometry | null {
+  // [y, half-width, front z, back z, egg] from the chin up to the crown
+  const skull = loftSdf([
+    [2.44, 0.05, 0.27, 0.18, 0],
+    [2.47, 0.105, 0.31, 0.07, 0.15],
+    [2.51, 0.145, 0.33, -0.02, 0.25],
+    [2.56, 0.18, 0.345, -0.1, 0.3],
+    [2.62, 0.205, 0.352, -0.17, 0.3],
+    [2.7, 0.225, 0.355, -0.25, 0.25],
+    [2.78, 0.243, 0.355, -0.31, 0.18],
+    [2.86, 0.262, 0.35, -0.37, 0.12],
+    [2.94, 0.28, 0.346, -0.4, 0.08],
+    [3.0, 0.288, 0.345, -0.405, 0.05],
+    [3.06, 0.287, 0.336, -0.4, 0.05],
+    [3.12, 0.275, 0.316, -0.38, 0.05],
+    [3.18, 0.25, 0.282, -0.345, 0.05],
+    [3.23, 0.215, 0.236, -0.3, 0.05],
+    [3.27, 0.165, 0.172, -0.235, 0],
+    [3.295, 0.09, 0.08, -0.14, 0],
+    [3.305, 0.02, 0.0, -0.06, 0],
+  ]);
+  const ear = (side: 1 | -1) => tiltedEllipsoidSdf([side * 0.268, 2.83, -0.07], [0.03, 0.098, 0.058], 0.2);
+  // Neck: slightly deeper than wide, leaning forward with the cervical curve
+  const NECK_DEPTH = 1.12;
+  const neckColumn = taperedCapsuleSdf([0, 2.66, -0.04 / NECK_DEPTH], [0, 2.2, -0.08 / NECK_DEPTH], 0.135, 0.15);
+  const neck: Sdf = (x, y, z) => neckColumn(x, y, z / NECK_DEPTH);
+  const head = smoothUnion(
+    0.03,
+    skull,
+    taperedCapsuleSdf([0, 2.9, 0.325], [0, 2.79, 0.368], 0.022, 0.032), // nose
+    ear(1),
+    ear(-1),
+  );
+  return meshSdf(
+    smoothUnion(0.09, head, neck),
+    new THREE.Vector3(-0.38, 1.98, -0.47),
+    new THREE.Vector3(0.38, 3.36, 0.45),
+    0.011,
+    0,
+    4,
+  );
+}
+
+/** Muscle groups whose surfaces enclose the body core */
+const CORE_SOURCE_CLASSES = new Set<MuscleId | NonMuscleZone>([
+  'neck', 'traps', 'delts', 'chest', 'abs', 'obliques', 'lats', 'upperBack', 'lowerBack',
+  'glutes', 'quads', 'hamstrings', 'deep', 'tendon',
+]);
+
+/**
+ * Body core from the neck to the top of the thighs, ~7 mm beneath the muscles. The muscle
+ * meshes are separate shells with gaps between them (sacrum, pelvic floor, groin, sternum,
+ * linea alba); the core closes them so nothing is see-through, and only shows inside them.
+ */
+function createBodyCoreRegion(): ShellRegion {
+  return new ShellRegion({
+    min: new THREE.Vector3(-0.82, -0.62, -0.56),
+    max: new THREE.Vector3(0.82, 2.8, 0.52),
+    voxel: 0.024,
+    radius: () => 0,
+    fills: [],
+  });
+}
+
+/** How the body core is sealed: wider around the pelvic floor, whose gaps are largest */
+const BODY_CORE_OPTIONS: CoreOptions = {
+  seal: (x, y) =>
+    THREE.MathUtils.lerp(
+      0.04,
+      0.085,
+      smoothstep(-0.48, -0.3, y) * (1 - smoothstep(0.25, 0.45, y)) * (1 - smoothstep(0.3, 0.42, Math.abs(x))),
+    ),
+  inset: 0.025,
+  plugs: [
+    // The upper arms close the shoulders (the arms themselves are not part of the core)
+    ...[1, -1].map((side) =>
+      taperedCapsuleSdf([side * 0.64, 2.0, -0.14], [side * 0.88, 0.96, -0.12], 0.15, 0.12),
+    ),
+    // Rib cage and abdomen, well inside the muscles, keep the trunk solid where the
+    // outside leaks in between muscles
+    ellipsoidSdf(0, 1.2, 0, 0.42, 0.75, 0.29),
+    ellipsoidSdf(0, 0.55, 0.02, 0.36, 0.35, 0.24),
+    // Pelvic basin and sacrum: no muscle covers the sacrum, coccyx or perineum, so without
+    // these the outside floods straight through the pelvis between the glutes
+    ellipsoidSdf(0, 0, -0.06, 0.3, 0.26, 0.26),
+    ellipsoidSdf(0, 0.1, -0.22, 0.1, 0.16, 0.08),
+  ],
+  // The upper arms stay free of the core, so raising an arm never stretches a web from it
+  exclude: [1, -1].map((side) =>
+    taperedCapsuleSdf([side * 0.71, 1.9, -0.13], [side * 0.9, 0.85, -0.1], 0.13, 0.15),
+  ),
+  // Open to the front, back and sides; the neck and thigh cuts stay closed
+  openFaces: [true, true, false, false, true, true],
+  blurPasses: 2,
+  smoothIterations: 4,
+};
+
 /**
  * Loads muscles.glb. Hosts that cannot serve .glb files can ship it as base64 text
  * (`*.b64.txt`) via VITE_MUSCLE_MODEL_PATH; it is decoded and parsed in memory, so no
@@ -1013,17 +1191,6 @@ export async function loadRealMuscleHumanoid(
     muscleMaterials[id] = trackMat(mat);
   }
 
-  const headShellMat = trackMat(
-    new THREE.MeshPhysicalMaterial({
-      color: FIGURE_PALETTE.studio.head,
-      map: fiberMaps.albedoMap,
-      roughness: 0.62,
-      metalness: 0.0,
-      clearcoat: 0.12,
-      clearcoatRoughness: 0.5,
-    }),
-  );
-
   const tendonMat = trackMat(
     new THREE.MeshPhysicalMaterial({
       color: FIGURE_PALETTE.studio.tendon, // pearly white fascia/tendon (Achilles, patellar, thoracolumbar)
@@ -1117,6 +1284,11 @@ export async function loadRealMuscleHumanoid(
     ({ region }) => new THREE.Box3(region.opts.min, region.opts.max),
   );
   const geoBox = new THREE.Box3();
+  // Body core under the muscles
+  const coreRegion = createBodyCoreRegion();
+  const coreBox = new THREE.Box3(coreRegion.opts.min, coreRegion.opts.max);
+  // Skin weights of every muscle, sampled by the body core so it bends with them
+  const muscleWeights = new SkinWeightField(BONE_NAMES.length, 0.05);
 
   for (const src of srcMeshes) {
     const rawName = src.name || src.parent?.name || '';
@@ -1147,16 +1319,25 @@ export async function loadRealMuscleHumanoid(
     shellRegions.forEach(({ region }, i) => {
       if (geoBox.intersectsBox(regionBoxes[i])) region.addGeometry(baseGeo);
     });
+    if (subCls === 'headShell') {
+      // The thin facial & scalp muscles are replaced by the smooth silhouette head
+      baseGeo.dispose();
+      continue;
+    }
+    if (CORE_SOURCE_CLASSES.has(parentCls) && geoBox.intersectsBox(coreBox)) {
+      coreRegion.addGeometry(baseGeo);
+    }
 
     if (normName === 'rectus-abdominis') {
       tuckRectusUnderPecs(baseGeo);
     }
 
     applySkinAttributes(baseGeo, rawName, parentCls);
+    muscleWeights.addGeometry(baseGeo);
 
     // OrganUI muscles.glb ships with ZERO UVs — generate anatomical fiber-direction UVs & smooth AO
     // BEFORE clipping/splitting so newly interpolated seam vertices inherit clean UVs, normals & AO!
-    if (subCls !== 'headShell' && subCls !== 'tendon') {
+    if (subCls !== 'tendon') {
       generateAnatomicalFiberUVs(baseGeo, normName, parentCls);
       bakeAnatomicalCreviceAO(baseGeo, normName, parentCls);
     }
@@ -1217,13 +1398,7 @@ export async function loadRealMuscleHumanoid(
     disposableGeos.push(baseGeo);
     if (!isZone) bakeMuscleBelly(baseGeo);
     const mat =
-      subCls === 'headShell'
-        ? headShellMat
-        : subCls === 'tendon'
-          ? tendonMat
-          : subCls === 'deep'
-            ? deepMat
-            : muscleMaterials[subCls];
+      subCls === 'tendon' ? tendonMat : subCls === 'deep' ? deepMat : muscleMaterials[subCls];
 
     const skinned = new THREE.SkinnedMesh(baseGeo, mat);
     skinned.name = rawName;
@@ -1242,37 +1417,26 @@ export async function loadRealMuscleHumanoid(
     skinnedGroup.add(skinned);
   }
 
-  // Create smooth anatomical cranium core inside the obsidian facial muscles so head silhouette looks completely solid & smooth from every angle!
-  const skullGeo = new THREE.SphereGeometry(0.24, 24, 20);
-  skullGeo.scale(0.88, 1.15, 1.05);
-  skullGeo.translate(0, 2.86, -0.02);
-  disposableGeos.push(skullGeo);
-  const skullSkinCount = skullGeo.attributes.position.count;
-  const sIdx = new Uint16Array(skullSkinCount * 4);
-  const sW = new Float32Array(skullSkinCount * 4);
-  for (let i = 0; i < skullSkinCount; i++) {
-    sIdx[i * 4] = BONE_IDX.head;
-    sW[i * 4] = 1;
-  }
-  skullGeo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(sIdx, 4));
-  skullGeo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(sW, 4));
-  const skullMesh = new THREE.SkinnedMesh(skullGeo, headShellMat);
-  skullMesh.castShadow = true;
-  skullMesh.receiveShadow = true;
-  skullMesh.frustumCulled = false;
-  skullMesh.bind(skeleton, restBindMatrix);
-  skinnedGroup.add(skullMesh);
-
-  // Sculpted obsidian inner torso core + sternum filler + solid foot shells so no holes or skeletal gaps show!
+  // Body core: closes the gaps between the separate muscle shells (sacrum, pelvic floor,
+  // groin, sternum, linea alba) and bends with the muscles around it
   const innerCoreMat = trackMat(
     new THREE.MeshPhysicalMaterial({
       color: FIGURE_PALETTE.studio.core,
-      roughness: 0.7,
+      roughness: 0.95,
       metalness: 0.0,
-      clearcoat: 0.1,
-      clearcoatRoughness: 0.5,
     }),
   );
+  const coreGeo = coreRegion.buildCore(BODY_CORE_OPTIONS);
+  if (coreGeo) {
+    disposableGeos.push(coreGeo);
+    muscleWeights.transfer(coreGeo, 10);
+    const core = new THREE.SkinnedMesh(coreGeo, innerCoreMat);
+    core.name = 'body-core';
+    core.receiveShadow = true;
+    core.frustumCulled = false;
+    core.bind(skeleton, restBindMatrix);
+    skinnedGroup.add(core);
+  }
 
   const addSkinnedCore = (
     geo: THREE.BufferGeometry,
@@ -1300,26 +1464,35 @@ export async function loadRealMuscleHumanoid(
     skinnedGroup.add(mesh);
   };
 
-  // Main dark inner torso/pelvis silhouette (safely recessed behind abdominal wall)
-  const coreGeo = new THREE.CapsuleGeometry(0.285, 1.38, 12, 22);
-  coreGeo.scale(1.14, 1.0, 0.72);
-  coreGeo.translate(0, 1.04, -0.04);
-  addSkinnedCore(coreGeo, (_x, cy) => {
-    computeVertexWeights('inner-core', 'abs', 0, cy, 0, tmpIdx, tmpW);
-  });
+  // Elbow: a joint filler and the olecranon (elbow point), both riding with the forearm, so a
+  // bent elbow shows a solid point instead of the gap where the triceps tendon thins out
+  for (const side of [1, -1] as const) {
+    const el = side > 0 ? BONE_IDX.elbowL : BONE_IDX.elbowR;
+    const onForearm = () => {
+      tmpIdx[0] = el;
+      tmpIdx[1] = 0;
+      tmpW[0] = 1;
+      tmpW[1] = 0;
+    };
+    const joint = new THREE.SphereGeometry(1, 20, 14);
+    joint.scale(0.085, 0.085, 0.072);
+    joint.translate(side * 0.86, 1.0, -0.13);
+    addSkinnedCore(joint, onForearm);
+    // Olecranon: the elbow point, tapering down the back of the forearm along the ulna
+    const tip: [number, number, number] = [side * 0.862, 0.995, -0.196];
+    const along: [number, number, number] = [tip[0] + side * 0.038, tip[1] - 0.158, tip[2] + 0.026];
+    const olecranon = meshSdf(
+      taperedCapsuleSdf(tip, along, 0.044, 0.026),
+      new THREE.Vector3(side * 0.862 - 0.1, 0.78, -0.3),
+      new THREE.Vector3(side * 0.862 + 0.1, 1.1, -0.1),
+      0.008,
+      0,
+      2,
+    );
+    if (olecranon) addSkinnedCore(olecranon, onForearm, true);
+  }
 
-  // Contoured obsidian sternum & upper chest plate filling the notch between left/right pectoralis major
-  const sternumGeo = new THREE.CapsuleGeometry(0.145, 0.56, 10, 18);
-  sternumGeo.scale(1.2, 1.0, 0.56);
-  sternumGeo.translate(0, 1.66, 0.255);
-  addSkinnedCore(sternumGeo, () => {
-    tmpIdx[0] = BONE_IDX.chest;
-    tmpIdx[1] = 0;
-    tmpW[0] = 1;
-    tmpW[1] = 0;
-  });
-
-  // Hand & foot skin shells (skinned exactly like the tendons they enclose)
+  // Hand & foot skin shells (skinned exactly like the tendons they enclose) and the head
   const extremityMat = trackMat(
     new THREE.MeshPhysicalMaterial({
       color: FIGURE_PALETTE.studio.extremity,
@@ -1332,6 +1505,18 @@ export async function loadRealMuscleHumanoid(
       sheenColor: new THREE.Color(0xffffff),
     }),
   );
+  const headGeo = buildSilhouetteHead();
+  if (headGeo) {
+    disposableGeos.push(headGeo);
+    applySkinAttributes(headGeo, 'head-shell', 'headShell');
+    const head = new THREE.SkinnedMesh(headGeo, extremityMat);
+    head.name = 'head-shell';
+    head.castShadow = true;
+    head.receiveShadow = true;
+    head.frustumCulled = false;
+    head.bind(skeleton, restBindMatrix);
+    skinnedGroup.add(head);
+  }
   for (const { region, weightCls } of shellRegions) {
     const shellGeo = region.build();
     if (!shellGeo) continue;
@@ -1454,7 +1639,6 @@ export async function loadRealMuscleHumanoid(
       const pal = FIGURE_PALETTE[theme];
       for (const id of ALL_SUB_MUSCLE_IDS) muscleMaterials[id].color.setHex(pal.muscle);
       deepMat.color.setHex(pal.deep);
-      headShellMat.color.setHex(pal.head);
       tendonMat.color.setHex(pal.tendon);
       innerCoreMat.color.setHex(pal.core);
       extremityMat.color.setHex(pal.extremity);

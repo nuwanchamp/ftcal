@@ -42,6 +42,22 @@ export interface ShellRegionOptions {
   smoothIterations?: number;
 }
 
+/** Options for {@link ShellRegion.buildCore}: a solid core just beneath the sampled surfaces. */
+export interface CoreOptions {
+  /** Gaps between surfaces narrower than twice this radius (GLB units) are sealed */
+  seal: (x: number, y: number, z: number) => number;
+  /** Depth of the core surface beneath the sampled surfaces */
+  inset: number;
+  /** Extra walls the outside cannot flood through (signed distance, negative inside) */
+  plugs?: Array<(x: number, y: number, z: number) => number>;
+  /** Regions the core is cut away from, e.g. limbs that plugs close (signed distance) */
+  exclude?: Array<(x: number, y: number, z: number) => number>;
+  /** Grid faces the outside floods in from, as [x-, x+, y-, y+, z-, z+] */
+  openFaces: [boolean, boolean, boolean, boolean, boolean, boolean];
+  blurPasses?: number;
+  smoothIterations?: number;
+}
+
 interface ShellGrid {
   nx: number;
   ny: number;
@@ -171,6 +187,119 @@ export class ShellRegion {
     const geo = surfaceNets(field, nx, ny, nz, min, voxel);
     if (!geo) return null;
     taubinSmooth(geo, this.opts.smoothIterations ?? 6);
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  /**
+   * Builds a closed core that sits `inset` beneath the sampled surfaces. The surfaces are
+   * thickened by the seal radius into walls and the outside is flooded in from the open grid
+   * faces: whatever the flood cannot reach is enclosed, so narrow gaps between surfaces are
+   * bridged while wide hollows stay open (the core never shows outside the surfaces there).
+   */
+  buildCore(o: CoreOptions): THREE.BufferGeometry | null {
+    const grid = this.croppedGrid();
+    if (!grid) return null;
+    const { nx, ny, nz, seeds, min } = grid;
+    const { voxel } = this.opts;
+    const N = nx * ny * nz;
+    const FAR = 0.06;
+    const coordX = (i: number) => min.x + i * voxel;
+    const coordY = (j: number) => min.y + j * voxel;
+    const coordZ = (k: number) => min.z + k * voxel;
+
+    // 1. Walls: surfaces thickened by the seal radius, plus plugs
+    const dist2 = new Float32Array(N);
+    for (let i = 0; i < N; i++) dist2[i] = seeds[i] ? 0 : 1e10;
+    edt3d(dist2, nx, ny, nz);
+    const seal = new Float32Array(N);
+    const wall = new Uint8Array(N);
+    for (let k = 0; k < nz; k++) {
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) {
+          const idx = i + nx * (j + ny * k);
+          const x = coordX(i);
+          const y = coordY(j);
+          const z = coordZ(k);
+          const r = o.seal(x, y, z);
+          seal[idx] = r;
+          if (Math.sqrt(dist2[idx]) * voxel < r) wall[idx] = 1;
+          else if (o.plugs?.some((sdf) => sdf(x, y, z) < 0)) wall[idx] = 1;
+        }
+      }
+    }
+
+    // 2. Flood the outside in from the open faces (6-connected)
+    const outside = new Uint8Array(N);
+    const queue = new Int32Array(N);
+    let head = 0;
+    let tail = 0;
+    const seed = (idx: number) => {
+      if (wall[idx] || outside[idx]) return;
+      outside[idx] = 1;
+      queue[tail++] = idx;
+    };
+    const [xLo, xHi, yLo, yHi, zLo, zHi] = o.openFaces;
+    for (let k = 0; k < nz; k++) {
+      for (let j = 0; j < ny; j++) {
+        if (xLo) seed(nx * (j + ny * k));
+        if (xHi) seed(nx - 1 + nx * (j + ny * k));
+      }
+      for (let i = 0; i < nx; i++) {
+        if (yLo) seed(i + nx * ny * k);
+        if (yHi) seed(i + nx * (ny - 1 + ny * k));
+      }
+    }
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        if (zLo) seed(i + nx * j);
+        if (zHi) seed(i + nx * (j + ny * (nz - 1)));
+      }
+    }
+    const sx = 1;
+    const sy = nx;
+    const sz = nx * ny;
+    while (head < tail) {
+      const idx = queue[head++];
+      const i = idx % nx;
+      const j = ((idx - i) / nx) % ny;
+      const k = (idx - i - nx * j) / sz;
+      if (i > 0) seed(idx - sx);
+      if (i < nx - 1) seed(idx + sx);
+      if (j > 0) seed(idx - sy);
+      if (j < ny - 1) seed(idx + sy);
+      if (k > 0) seed(idx - sz);
+      if (k < nz - 1) seed(idx + sz);
+    }
+
+    // 3. Core: deeper than seal + inset below the outside
+    for (let i = 0; i < N; i++) dist2[i] = outside[i] ? 0 : 1e10;
+    edt3d(dist2, nx, ny, nz);
+    const field = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const v = Math.sqrt(dist2[i]) * voxel - (seal[i] + o.inset);
+      field[i] = THREE.MathUtils.clamp(v, -FAR, FAR);
+    }
+    if (o.exclude?.length) {
+      for (let k = 0; k < nz; k++) {
+        for (let j = 0; j < ny; j++) {
+          for (let i = 0; i < nx; i++) {
+            const idx = i + nx * (j + ny * k);
+            for (const sdf of o.exclude) {
+              const d = sdf(coordX(i), coordY(j), coordZ(k));
+              if (d < field[idx]) field[idx] = Math.max(-FAR, d);
+            }
+          }
+        }
+      }
+    }
+
+    const blurPasses = o.blurPasses ?? 2;
+    for (let p = 0; p < blurPasses; p++) blur121(field, nx, ny, nz);
+    forceBorder(field, nx, ny, nz, -FAR);
+    const geo = surfaceNets(field, nx, ny, nz, min, voxel);
+    if (!geo) return null;
+    taubinSmooth(geo, o.smoothIterations ?? 4);
     geo.computeVertexNormals();
     return geo;
   }
@@ -665,4 +794,91 @@ export function taperedCapsuleSdf(
     const dz = pz - abz * t;
     return Math.sqrt(dx * dx + dy * dy + dz * dz) - (ra + (rb - ra) * t);
   };
+}
+
+/** Signed distance function in muscles.glb units (negative inside). */
+export type Sdf = (x: number, y: number, z: number) => number;
+
+/** Polynomial smooth union: joins the shapes with a fillet roughly `k` wide. */
+export function smoothUnion(k: number, ...sdfs: Sdf[]): Sdf {
+  return (x, y, z) => {
+    let d = sdfs[0](x, y, z);
+    for (let i = 1; i < sdfs.length; i++) {
+      const b = sdfs[i](x, y, z);
+      const h = Math.max(k - Math.abs(d - b), 0) / k;
+      d = Math.min(d, b) - h * h * k * 0.25;
+    }
+    return d;
+  };
+}
+
+/** Polygonises the surface of an analytic solid inside the box [min, max]. */
+export function meshSdf(
+  sdf: Sdf,
+  min: THREE.Vector3,
+  max: THREE.Vector3,
+  voxel: number,
+  blurPasses = 1,
+  smoothIterations = 4,
+): THREE.BufferGeometry | null {
+  const nx = Math.ceil((max.x - min.x) / voxel) + 1;
+  const ny = Math.ceil((max.y - min.y) / voxel) + 1;
+  const nz = Math.ceil((max.z - min.z) / voxel) + 1;
+  const FAR = 0.06;
+  const field = new Float32Array(nx * ny * nz);
+  // Evaluate a coarse lattice first: blocks whose corners all lie well clear of the surface
+  // (on one side) are filled without evaluating the solid at every voxel inside them
+  const S = 4;
+  const bx = Math.ceil((nx - 1) / S) + 1;
+  const by = Math.ceil((ny - 1) / S) + 1;
+  const bz = Math.ceil((nz - 1) / S) + 1;
+  const coarse = new Float32Array(bx * by * bz);
+  for (let k = 0; k < bz; k++) {
+    for (let j = 0; j < by; j++) {
+      for (let i = 0; i < bx; i++) {
+        coarse[i + bx * (j + by * k)] = sdf(min.x + i * S * voxel, min.y + j * S * voxel, min.z + k * S * voxel);
+      }
+    }
+  }
+  const clear = S * voxel * Math.sqrt(3) + 2 * voxel + 0.03;
+  for (let kb = 0; kb < bz - 1; kb++) {
+    for (let jb = 0; jb < by - 1; jb++) {
+      for (let ib = 0; ib < bx - 1; ib++) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (let c = 0; c < 8; c++) {
+          const d = coarse[ib + (c & 1) + bx * (jb + ((c >> 1) & 1) + by * (kb + (c >> 2)))];
+          if (d < lo) lo = d;
+          if (d > hi) hi = d;
+        }
+        const fill = lo > clear ? -FAR : hi < -clear ? FAR : 0;
+        // Each voxel belongs to exactly one block (the last block also takes the far face)
+        const k1 = kb === bz - 2 ? nz - 1 : Math.min(nz - 1, kb * S + S - 1);
+        const j1 = jb === by - 2 ? ny - 1 : Math.min(ny - 1, jb * S + S - 1);
+        const i1 = ib === bx - 2 ? nx - 1 : Math.min(nx - 1, ib * S + S - 1);
+        for (let k = kb * S; k <= k1; k++) {
+          const z = min.z + k * voxel;
+          for (let j = jb * S; j <= j1; j++) {
+            const y = min.y + j * voxel;
+            for (let i = ib * S; i <= i1; i++) {
+              const idx = i + nx * (j + ny * k);
+              if (fill !== 0) {
+                field[idx] = fill;
+              } else {
+                const v = -sdf(min.x + i * voxel, y, z);
+                field[idx] = v < -FAR ? -FAR : v > FAR ? FAR : v;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for (let p = 0; p < blurPasses; p++) blur121(field, nx, ny, nz);
+  forceBorder(field, nx, ny, nz, -FAR);
+  const geo = surfaceNets(field, nx, ny, nz, min, voxel);
+  if (!geo) return null;
+  taubinSmooth(geo, smoothIterations);
+  geo.computeVertexNormals();
+  return geo;
 }
