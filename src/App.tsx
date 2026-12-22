@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   ChevronDown,
   ChevronUp,
   Pause,
@@ -9,6 +10,8 @@ import {
 } from 'lucide-react';
 import { AnatomyViewport, type CameraRequest } from './components/AnatomyViewport';
 import { InspectorDrawer, type DrawerTab } from './components/InspectorDrawer';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { MUSCLES } from './data/calisthenicsData';
 import { EXERCISE_SUB_MUSCLES, SUB_MUSCLES } from './data/subMuscles';
 import type {
@@ -21,7 +24,16 @@ import type {
   SubMuscleId,
 } from './types/anatomy';
 
+export interface LocalWorkoutLogEntry {
+  id: string;
+  exerciseId: string;
+  setsCompleted: number;
+  repsCompleted: string;
+  createdAtMs: number;
+}
+
 const STORAGE_KEY = 'vecta_form_routine_v1';
+const LOGS_STORAGE_KEY = 'vecta_form_workout_logs_v1';
 
 const CAMERA_PRESETS: Record<
   CameraPreset,
@@ -44,13 +56,24 @@ function loadInitialRoutine(): RoutineItem[] {
   }
 }
 
+function loadInitialLogs(): LocalWorkoutLogEntry[] {
+  try {
+    const raw = localStorage.getItem(LOGS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export default function App() {
   const [selectedMuscle, setSelectedMuscle] = useState<MuscleId | null>('chest');
   const [selectedSubMuscle, setSelectedSubMuscle] = useState<SubMuscleId | null>('chest_upper');
   const [hoveredSubMuscle, setHoveredSubMuscle] = useState<SubMuscleId | null>(null);
   const [activeExercise, setActiveExercise] = useState<Exercise | null>(null);
-  const [stance, setStance] = useState<StancePreset>('flex');
-  const [studioTheme, setStudioTheme] = useState<StudioTheme>('studio');
+  const [stance, setStance] = useState<StancePreset>('neutral');
+  const [studioTheme, setStudioTheme] = useState<StudioTheme>('obsidian');
   const onLightBackdrop = studioTheme === 'studio';
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('hero');
   const [cameraRequest, setCameraRequest] = useState<CameraRequest | null>(null);
@@ -67,8 +90,10 @@ export default function App() {
   const [scrubPhase, setScrubPhase] = useState<number | null>(null);
 
   const [routine, setRoutine] = useState<RoutineItem[]>(loadInitialRoutine);
+  const [workoutLogs, setWorkoutLogs] = useState<LocalWorkoutLogEntry[]>(loadInitialLogs);
   const camReqCounter = useRef(0);
 
+  // Persist routine & workout logs locally (no Firestore database required)
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(routine));
@@ -76,6 +101,14 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [routine]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOGS_STORAGE_KEY, JSON.stringify(workoutLogs));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [workoutLogs]);
 
   const sendCamera = useCallback(
     (azimuth: number, polar: number, distance: number, targetY: number) => {
@@ -139,7 +172,13 @@ export default function App() {
       setScrubPhase(null);
       setPhase(0);
       setDrawerTab('atlas');
-      setDrawerOpen(true);
+      // On mobile/tablet, collapse the bottom sheet so the animated exercise and playback dock stay unobstructed
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setDrawerOpen(false);
+        setDockCollapsed(false);
+      } else {
+        setDrawerOpen(true);
+      }
 
       const azimuth =
         exercise.cameraView === 'front'
@@ -206,6 +245,36 @@ export default function App() {
     [],
   );
 
+  const handleLoadPresetRoutine = useCallback((items: RoutineItem[]) => {
+    setRoutine(items);
+  }, []);
+
+  const handleLogWorkout = useCallback(
+    (exerciseId: string, setsCompleted: number, repsCompleted: string) => {
+      const entry: LocalWorkoutLogEntry = {
+        id: `${exerciseId}-${Date.now()}`,
+        exerciseId,
+        setsCompleted,
+        repsCompleted,
+        createdAtMs: Date.now(),
+      };
+      setWorkoutLogs((prev) => [entry, ...prev].slice(0, 25));
+    },
+    [],
+  );
+
+  const handleDeleteLog = useCallback((logId: string) => {
+    setWorkoutLogs((prev) => prev.filter((l) => l.id !== logId));
+  }, []);
+
+  const handleThemeChange = useCallback((nextTheme: StudioTheme) => {
+    setStudioTheme(nextTheme);
+  }, []);
+
+  const handleStanceChange = useCallback((nextStance: StancePreset) => {
+    setStance(nextStance);
+  }, []);
+
   const handleNavClick = useCallback((nextTab: DrawerTab) => {
     setDrawerTab(nextTab);
     setDrawerOpen(true);
@@ -237,7 +306,7 @@ export default function App() {
         : 'Click any muscle to inspect exercises';
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#3a3f44]">
+    <div className="relative h-[100dvh] w-screen overflow-hidden bg-[#14171a]">
       {/* Full-viewport 3D WebGL Anatomy Canvas */}
       <AnatomyViewport
         selectedMuscle={selectedMuscle}
@@ -257,22 +326,23 @@ export default function App() {
         onPhaseChange={setPhase}
       />
 
-      {/* Minimal 3-Zone Top Bar */}
-      <header className="pointer-events-none fixed left-0 right-0 top-0 z-30 flex h-14 items-center justify-between gap-6 px-5">
+      {/* Minimal 3-Zone Top Bar (safe-area aware, uncrowded on 360px phones) */}
+      <header className="pointer-events-none fixed left-0 right-0 top-0 z-30 flex items-center justify-between gap-2 px-3 pb-2 pt-[max(10px,env(safe-area-inset-top))] sm:h-14 sm:gap-6 sm:px-5 sm:py-0">
         <button
           type="button"
           onClick={() => {
             setActiveExercise(null);
             applyCameraPreset('hero');
           }}
-          className={`pointer-events-auto whitespace-nowrap shrink-0 font-display text-lg font-semibold tracking-tight transition-opacity hover:opacity-85 ${
+          className={`pointer-events-auto whitespace-nowrap shrink-0 font-display text-sm font-semibold tracking-tight transition-opacity hover:opacity-85 sm:text-lg ${
             onLightBackdrop ? 'text-[#1c1f23]' : 'text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.5)]'
           }`}
         >
-          Vecta Form
+          <span className="sm:hidden">Vecta</span>
+          <span className="hidden sm:inline">Vecta Form</span>
         </button>
 
-        <nav className="pointer-events-auto flex items-center gap-6 text-sm font-medium">
+        <nav className="pointer-events-auto flex items-center gap-3 text-xs font-medium sm:gap-6 sm:text-sm">
           {(
             [
               { id: 'atlas', label: 'Atlas' },
@@ -286,13 +356,13 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => handleNavClick(item.id)}
-                className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                className={`whitespace-nowrap shrink-0 py-1 transition-colors ${
                   onLightBackdrop
                     ? isActive
-                      ? 'border-b-2 border-[#c41f17] text-[#1c1f23]'
+                      ? 'border-b-2 border-[#2563eb] text-[#1c1f23]'
                       : 'border-b-2 border-transparent text-[#5b626b] hover:text-[#1c1f23]'
                     : isActive
-                      ? 'border-b-2 border-[#c8ff00] text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.45)]'
+                      ? 'border-b-2 border-[#3b82f6] text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.45)]'
                       : 'border-b-2 border-transparent text-[#dce2e8] drop-shadow-[0_1px_4px_rgba(0,0,0,0.45)] hover:text-white'
                 }`}
               >
@@ -302,15 +372,22 @@ export default function App() {
           })}
         </nav>
 
-        <button
-          type="button"
-          onClick={handleResetView}
-          className="pointer-events-auto flex whitespace-nowrap shrink-0 items-center gap-1.5 rounded-xl border border-white/15 bg-[#14171b]/88 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:border-[#c8ff00]/60 hover:text-[#c8ff00]"
-        >
-          <RotateCcw className="h-3.5 w-3.5" />
-          Reset View
-        </button>
+        <div className="pointer-events-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <PWAInstallButton onLightBackdrop={onLightBackdrop} />
+
+          <button
+            type="button"
+            onClick={handleResetView}
+            aria-label="Reset camera view"
+            className="flex h-8 w-8 whitespace-nowrap shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-[#14171b]/88 text-xs font-medium text-white transition-colors hover:border-[#3b82f6]/70 hover:text-[#60a5fa] sm:h-auto sm:w-auto sm:px-3.5 sm:py-2"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">Reset View</span>
+          </button>
+        </div>
       </header>
+
+      <OfflineIndicator />
 
       {/* Quiet bottom-left context hint on desktop (hidden when dock collapsed or drawer covers) */}
       {!dockCollapsed && (
@@ -339,46 +416,48 @@ export default function App() {
         onAddToRoutine={handleAddToRoutine}
         onRemoveFromRoutine={handleRemoveFromRoutine}
         onUpdateRoutineItem={handleUpdateRoutineItem}
-        onLoadPresetRoutine={setRoutine}
+        onLoadPresetRoutine={handleLoadPresetRoutine}
+        workoutLogs={workoutLogs}
+        onLogWorkout={handleLogWorkout}
+        onDeleteLog={handleDeleteLog}
       />
 
       {/* Unified Collapsible Bottom Control Dock (Zero backdrop-filter over WebGL) */}
       <div
-        className={`fixed bottom-4 z-20 flex flex-col items-center transition-all duration-200 ${
-          drawerOpen
-            ? 'left-1/2 -translate-x-1/2 lg:left-[calc((100vw-372px)/2)]'
-            : 'left-1/2 -translate-x-1/2'
-        } ${drawerOpen ? 'hidden lg:flex' : 'flex'}`}
-        style={{
-          transform: dockCollapsed
-            ? 'translate(-50%, calc(100% - 34px))'
-            : 'translate(-50%, 0)',
-          maxWidth: 'min(920px, 94vw)',
-        }}
+        className={`pointer-events-none fixed bottom-[max(22px,calc(env(safe-area-inset-bottom)+18px))] left-0 right-0 z-20 justify-center px-2.5 ${
+          drawerOpen ? 'hidden lg:flex lg:right-[372px]' : 'flex'
+        }`}
       >
-        <button
-          type="button"
-          onClick={() => setDockCollapsed((v) => !v)}
-          className="mb-1.5 flex items-center gap-1 rounded-t-lg border border-b-0 border-white/10 bg-[#14171b]/92 px-3 py-1 text-[11px] font-medium text-[#b5bec8] transition-colors hover:text-white"
-        >
-          {dockCollapsed ? (
-            <>
-              <ChevronUp className="h-3.5 w-3.5" />
-              Show Controls
-            </>
-          ) : (
-            <>
-              <ChevronDown className="h-3.5 w-3.5" />
-              Hide Controls
-            </>
-          )}
-        </button>
+        <div className="pointer-events-auto flex max-w-full flex-col items-center">
+          <button
+            type="button"
+            onClick={() => setDockCollapsed((v) => !v)}
+            className={`flex items-center gap-1 border border-white/10 bg-[#14171b]/92 px-3 py-1 text-[11px] font-medium text-[#b5bec8] transition-colors hover:text-white ${
+              dockCollapsed ? 'rounded-lg' : 'mb-1.5 rounded-t-lg border-b-0'
+            }`}
+          >
+            {dockCollapsed ? (
+              <>
+                <ChevronUp className="h-3.5 w-3.5" />
+                Show Controls
+              </>
+            ) : (
+              <>
+                <ChevronDown className="h-3.5 w-3.5" />
+                Hide Controls
+              </>
+            )}
+          </button>
 
-        <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-white/12 bg-[#14171b]/94 px-3 py-2 shadow-2xl">
+          <div
+            className={`${
+              dockCollapsed ? 'hidden' : 'flex'
+            } max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/12 bg-[#14171b]/94 px-2.5 py-2 shadow-2xl sm:gap-2 sm:px-3`}
+          >
           {/* Active Exercise Playback Controls */}
           {activeExercise && (
             <>
-              <div className="flex items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -386,26 +465,38 @@ export default function App() {
                     setIsPlaying((p) => !p);
                   }}
                   aria-label={isPlaying ? 'Pause animation' : 'Play animation'}
-                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#c8ff00] text-[#111315] transition-colors hover:bg-[#d6ff40]"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#2563eb] text-white transition-colors hover:bg-[#3b82f6] sm:h-8 sm:w-8"
                 >
                   {isPlaying ? (
-                    <Pause className="h-3.5 w-3.5 fill-current" />
+                    <Pause className="h-4 w-4 fill-current sm:h-3.5 sm:w-3.5" />
                   ) : (
-                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <Play className="h-4 w-4 fill-current sm:h-3.5 sm:w-3.5" />
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={handleStopExercise}
                   aria-label="Stop exercise demo"
-                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/8 text-[#c7cfd8] transition-colors hover:bg-white/16 hover:text-white"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg bg-white/8 text-[#c7cfd8] transition-colors hover:bg-white/16 hover:text-white sm:h-8 sm:w-8"
                 >
-                  <Square className="h-3 w-3 fill-current" />
+                  <Square className="h-3.5 w-3.5 fill-current sm:h-3 sm:w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerTab('atlas');
+                    setDrawerOpen(true);
+                  }}
+                  aria-label="Open exercise form guide"
+                  className="flex h-9 items-center gap-1 rounded-lg bg-white/8 px-2.5 text-xs font-medium text-[#60a5fa] transition-colors hover:bg-white/16 lg:hidden"
+                >
+                  <BookOpen className="h-3.5 w-3.5" />
+                  Guide
                 </button>
               </div>
 
               {/* Rep Scrubber */}
-              <div className="flex items-center gap-2 px-1">
+              <div className="flex shrink-0 items-center gap-2 px-1">
                 <span className="font-mono text-[11px] tabular-nums text-[#8b96a3]">
                   Rep
                 </span>
@@ -430,15 +521,15 @@ export default function App() {
               </div>
 
               {/* Speed Switch */}
-              <div className="flex items-center rounded-lg bg-white/6 p-0.5 text-[11px]">
+              <div className="flex shrink-0 items-center rounded-lg bg-white/6 p-0.5 text-[11px]">
                 {[0.5, 1, 1.5].map((spd) => (
                   <button
                     key={spd}
                     type="button"
                     onClick={() => setSpeed(spd)}
-                    className={`rounded-md px-2 py-1 font-mono tabular-nums transition-colors ${
+                    className={`rounded-md px-2 py-1.5 font-mono tabular-nums transition-colors sm:py-1 ${
                       speed === spd
-                        ? 'bg-white/18 font-semibold text-[#c8ff00]'
+                        ? 'bg-white/18 font-semibold text-[#60a5fa]'
                         : 'text-[#9aa5b1] hover:text-white'
                     }`}
                   >
@@ -447,18 +538,18 @@ export default function App() {
                 ))}
               </div>
 
-              <div className="h-5 w-px bg-white/12" />
+              <div className="hidden h-5 w-px shrink-0 bg-white/12 sm:block" />
             </>
           )}
 
           {/* Camera View Presets */}
-          <div className="flex items-center rounded-lg bg-white/6 p-0.5 text-xs">
+          <div className="flex shrink-0 items-center rounded-lg bg-white/6 p-0.5 text-xs">
             {(['hero', 'front', 'back', 'side'] as const).map((preset) => (
               <button
                 key={preset}
                 type="button"
                 onClick={() => applyCameraPreset(preset)}
-                className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 transition-colors ${
+                className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 transition-colors sm:py-1 ${
                   cameraPreset === preset && !activeExercise
                     ? 'bg-white/18 font-medium text-white'
                     : 'text-[#9aa5b1] hover:text-white'
@@ -472,16 +563,16 @@ export default function App() {
           {/* Stance Preset (Flex vs Neutral) when not in an active exercise */}
           {!activeExercise && (
             <>
-              <div className="h-5 w-px bg-white/12" />
-              <div className="flex items-center rounded-lg bg-white/6 p-0.5 text-xs">
+              <div className="hidden h-5 w-px shrink-0 bg-white/12 sm:block" />
+              <div className="flex shrink-0 items-center rounded-lg bg-white/6 p-0.5 text-xs">
                 {(['flex', 'neutral'] as const).map((s) => (
                   <button
                     key={s}
                     type="button"
-                    onClick={() => setStance(s)}
-                    className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 capitalize transition-colors ${
+                    onClick={() => handleStanceChange(s)}
+                    className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 capitalize transition-colors sm:py-1 ${
                       stance === s
-                        ? 'bg-[#c8ff00] font-medium text-[#111315]'
+                        ? 'bg-[#2563eb] font-medium text-white'
                         : 'text-[#9aa5b1] hover:text-white'
                     }`}
                   >
@@ -492,16 +583,16 @@ export default function App() {
             </>
           )}
 
-          <div className="h-5 w-px bg-white/12" />
+          <div className="hidden h-5 w-px shrink-0 bg-white/12 sm:block" />
 
           {/* Studio Backdrop Mood Toggle */}
-          <div className="flex items-center rounded-lg bg-white/6 p-0.5 text-xs">
+          <div className="flex shrink-0 items-center rounded-lg bg-white/6 p-0.5 text-xs">
             {(['studio', 'obsidian'] as const).map((theme) => (
               <button
                 key={theme}
                 type="button"
-                onClick={() => setStudioTheme(theme)}
-                className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 capitalize transition-colors ${
+                onClick={() => handleThemeChange(theme)}
+                className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 capitalize transition-colors sm:py-1 ${
                   studioTheme === theme
                     ? 'bg-white/18 font-medium text-white'
                     : 'text-[#9aa5b1] hover:text-white'
@@ -510,6 +601,7 @@ export default function App() {
                 {theme}
               </button>
             ))}
+          </div>
           </div>
         </div>
       </div>

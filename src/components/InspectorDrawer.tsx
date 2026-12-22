@@ -1,9 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Dumbbell,
+  History,
   Play,
   Plus,
   Search,
@@ -34,6 +36,14 @@ import type {
 
 export type DrawerTab = 'atlas' | 'exercises' | 'routine';
 
+export interface DrawerWorkoutLog {
+  id: string;
+  exerciseId: string;
+  setsCompleted: number;
+  repsCompleted: string;
+  createdAtMs: number;
+}
+
 interface InspectorDrawerProps {
   open: boolean;
   tab: DrawerTab;
@@ -50,6 +60,9 @@ interface InspectorDrawerProps {
   onRemoveFromRoutine: (exerciseId: string) => void;
   onUpdateRoutineItem: (exerciseId: string, sets: number, reps: string) => void;
   onLoadPresetRoutine: (items: RoutineItem[]) => void;
+  workoutLogs?: DrawerWorkoutLog[];
+  onLogWorkout?: (exerciseId: string, sets: number, reps: string) => void;
+  onDeleteLog?: (logId: string) => void;
 }
 
 const EQUIPMENT_LABELS: Record<EquipmentType, string> = {
@@ -111,6 +124,9 @@ export function InspectorDrawer({
   onRemoveFromRoutine,
   onUpdateRoutineItem,
   onLoadPresetRoutine,
+  workoutLogs = [],
+  onLogWorkout,
+  onDeleteLog,
 }: InspectorDrawerProps) {
   const [regionFilter, setRegionFilter] = useState<'all' | BodyRegion>('all');
   const [expandedFamilies, setExpandedFamilies] = useState<Set<string>>(
@@ -119,6 +135,26 @@ export function InspectorDrawer({
   const [query, setQuery] = useState('');
   const [diffFilter, setDiffFilter] = useState<'All' | Difficulty>('All');
   const [eqFilter, setEqFilter] = useState<'all' | EquipmentType>('all');
+  const [sheetExpanded, setSheetExpanded] = useState(false);
+  const dragStartYRef = useRef<number | null>(null);
+
+  const handleSheetTouchStart = (e: React.TouchEvent) => {
+    dragStartYRef.current = e.touches[0]?.clientY ?? null;
+  };
+
+  const handleSheetTouchEnd = (e: React.TouchEvent) => {
+    const startY = dragStartYRef.current;
+    dragStartYRef.current = null;
+    if (startY === null) return;
+    const endY = e.changedTouches[0]?.clientY ?? startY;
+    const deltaY = endY - startY;
+    if (deltaY < -44) {
+      setSheetExpanded(true);
+    } else if (deltaY > 48) {
+      if (sheetExpanded) setSheetExpanded(false);
+      else onClose();
+    }
+  };
 
   const routineIds = useMemo(() => new Set(routine.map((r) => r.exerciseId)), [routine]);
 
@@ -171,11 +207,28 @@ export function InspectorDrawer({
   return (
     <aside
       aria-label="Anatomy and Exercise Inspector"
-      className="fixed bottom-0 right-0 z-20 flex max-h-[54vh] w-full flex-col border-t border-white/10 bg-[#14171b]/95 text-[#f2f4f7] shadow-2xl lg:bottom-4 lg:right-4 lg:top-16 lg:max-h-none lg:w-[356px] lg:rounded-2xl lg:border"
+      className={`fixed bottom-0 left-0 right-0 z-30 flex w-full flex-col rounded-t-2xl border-t border-white/12 bg-[#14171b]/96 text-[#f2f4f7] shadow-2xl transition-[max-height,height] duration-200 lg:bottom-4 lg:left-auto lg:right-4 lg:top-16 lg:h-auto lg:max-h-none lg:w-[356px] lg:rounded-2xl lg:border ${
+        sheetExpanded ? 'h-[82dvh] max-h-[82dvh]' : 'max-h-[48dvh]'
+      }`}
     >
+      {/* Mobile swipe handle */}
+      <div
+        onTouchStart={handleSheetTouchStart}
+        onTouchEnd={handleSheetTouchEnd}
+        onClick={() => setSheetExpanded((v) => !v)}
+        className="flex shrink-0 cursor-pointer items-center justify-center pt-2 pb-1 lg:hidden"
+        aria-hidden="true"
+      >
+        <div className="h-1 w-10 rounded-full bg-white/25" />
+      </div>
+
       {/* Header row */}
-      <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-5 py-3.5">
-        <h2 className="font-display text-base font-semibold tracking-tight text-[#f2f4f7]">
+      <div
+        onTouchStart={handleSheetTouchStart}
+        onTouchEnd={handleSheetTouchEnd}
+        className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5 lg:px-5 lg:py-3.5"
+      >
+        <h2 className="truncate font-display text-base font-semibold tracking-tight text-[#f2f4f7]">
           {tab === 'atlas'
             ? activeExercise
               ? activeExercise.name
@@ -188,18 +241,35 @@ export function InspectorDrawer({
               ? 'Calisthenics Library'
               : `Workout Routine (${routine.length})`}
         </h2>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close panel"
-          className="flex h-8 w-8 items-center justify-center rounded-lg text-[#9aa5b1] transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c8ff00]"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setSheetExpanded((v) => !v)}
+            aria-label={sheetExpanded ? 'Collapse panel' : 'Expand panel'}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[#9aa5b1] transition-colors hover:bg-white/10 hover:text-white lg:hidden"
+          >
+            {sheetExpanded ? (
+              <ChevronDown className="h-4 w-4" />
+            ) : (
+              <ChevronUp className="h-4 w-4" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSheetExpanded(false);
+              onClose();
+            }}
+            aria-label="Close panel"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[#9aa5b1] transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3b82f6]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Scrollable body */}
-      <div className="vf-scroll flex-1 overflow-y-auto px-5 py-4">
+      <div className="vf-scroll flex-1 overflow-y-auto px-4 py-3.5 pb-[max(18px,env(safe-area-inset-bottom))] lg:px-5 lg:py-4 lg:pb-4">
         {/* === ATLAS TAB === */}
         {tab === 'atlas' && (
           <div className="space-y-5">
@@ -215,7 +285,7 @@ export function InspectorDrawer({
                   <button
                     type="button"
                     onClick={onStopExercise}
-                    className="font-medium text-[#c8ff00] transition-opacity hover:opacity-80"
+                    className="font-medium text-[#60a5fa] transition-opacity hover:opacity-80"
                   >
                     Exit demo
                   </button>
@@ -237,7 +307,7 @@ export function InspectorDrawer({
                   </div>
                   <div className="px-3 py-2.5">
                     <div className="text-[11px] text-[#8b96a3]">Tempo</div>
-                    <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[#c8ff00]">
+                    <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[#60a5fa]">
                       {activeExercise.tempo}
                     </div>
                   </div>
@@ -259,7 +329,7 @@ export function InspectorDrawer({
                           onStopExercise();
                           onSelectSubMuscle(id);
                         }}
-                        className="font-medium text-[#c8ff00] underline-offset-4 hover:underline"
+                        className="font-medium text-[#60a5fa] underline-offset-4 hover:underline"
                       >
                         {SUB_MUSCLES[id].name} (Primary)
                       </button>
@@ -286,7 +356,7 @@ export function InspectorDrawer({
                   <ol className="space-y-2 text-[13px] leading-snug text-[#d4dbe3]">
                     {activeExercise.cues.map((cue, idx) => (
                       <li key={idx} className="flex gap-2.5">
-                        <span className="font-mono text-xs tabular-nums text-[#c8ff00]/80">
+                        <span className="font-mono text-xs tabular-nums text-[#60a5fa]/85">
                           {idx + 1}.
                         </span>
                         <span>{cue}</span>
@@ -311,8 +381,8 @@ export function InspectorDrawer({
                   }
                   className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition-colors ${
                     routineIds.has(activeExercise.id)
-                      ? 'border border-white/15 bg-white/5 text-[#c8ff00] hover:bg-white/10'
-                      : 'bg-[#c8ff00] text-[#111315] hover:bg-[#d5ff38]'
+                      ? 'border border-white/15 bg-white/5 text-[#60a5fa] hover:bg-white/10'
+                      : 'bg-[#2563eb] text-white hover:bg-[#3b82f6]'
                   }`}
                 >
                   {routineIds.has(activeExercise.id) ? (
@@ -334,7 +404,7 @@ export function InspectorDrawer({
             {!activeExercise && muscleInfo && (
               <div className="space-y-4">
                 <div className="space-y-1.5">
-                  <div className="text-xs text-[#c8ff00]">
+                  <div className="text-xs text-[#60a5fa]">
                     {subInfo ? subInfo.latinName : muscleInfo.latinName}
                     {subInfo && (
                       <>
@@ -363,7 +433,7 @@ export function InspectorDrawer({
                           onClick={() => onSelectSubMuscle(sid)}
                           className={`flex-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
                             activeSub
-                              ? 'bg-[#c8ff00] text-[#111315]'
+                              ? 'bg-[#2563eb] text-white'
                               : 'text-[#a3adb8] hover:bg-white/10 hover:text-white'
                           }`}
                         >
@@ -487,7 +557,7 @@ export function InspectorDrawer({
                           onClick={() => onSelectSubMuscle(singleId)}
                           className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
                             isSel
-                              ? 'border-[#c8ff00]/60 bg-[#c8ff00]/12 font-medium text-[#c8ff00]'
+                              ? 'border-[#3b82f6]/60 bg-[#3b82f6]/15 font-medium text-[#60a5fa]'
                               : 'border-white/8 bg-white/[0.03] text-[#c7cfd8] hover:border-white/20 hover:bg-white/[0.07] hover:text-white'
                           }`}
                         >
@@ -501,7 +571,7 @@ export function InspectorDrawer({
                         key={fam.id}
                         className={`overflow-hidden rounded-lg border transition-colors ${
                           isActiveFamily
-                            ? 'border-[#c8ff00]/35 bg-white/[0.04]'
+                            ? 'border-[#3b82f6]/35 bg-white/[0.04]'
                             : 'border-white/8 bg-white/[0.02]'
                         }`}
                       >
@@ -526,7 +596,7 @@ export function InspectorDrawer({
                             onClick={() => onSelectMuscle(fam.parentId)}
                             className={`px-2.5 py-2 text-[10px] font-medium transition-colors ${
                               isActiveFamily && selectedSubMuscle === null
-                                ? 'text-[#c8ff00]'
+                                ? 'text-[#60a5fa]'
                                 : 'text-[#7a8592] hover:text-white'
                             }`}
                           >
@@ -546,7 +616,7 @@ export function InspectorDrawer({
                                   onClick={() => onSelectSubMuscle(sid)}
                                   className={`flex items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
                                     isSel
-                                      ? 'bg-[#c8ff00]/15 font-medium text-[#c8ff00]'
+                                      ? 'bg-[#3b82f6]/18 font-medium text-[#60a5fa]'
                                       : 'text-[#aeb8c3] hover:bg-white/[0.06] hover:text-white'
                                   }`}
                                 >
@@ -578,7 +648,7 @@ export function InspectorDrawer({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search movement or muscle..."
-                className="w-full rounded-xl border border-white/10 bg-[#1c2026] py-2 pl-9 pr-3 text-sm text-white placeholder:text-[#6f7b87] focus:border-[#c8ff00]/60 focus:outline-none"
+                className="w-full rounded-xl border border-white/10 bg-[#1c2026] py-2.5 pl-9 pr-3 text-base text-white placeholder:text-[#6f7b87] focus:border-[#3b82f6]/70 focus:outline-none sm:py-2 sm:text-sm"
               />
             </div>
 
@@ -590,7 +660,7 @@ export function InspectorDrawer({
                   onClick={() => setDiffFilter(lvl)}
                   className={`rounded-lg px-2.5 py-1 text-xs transition-colors ${
                     diffFilter === lvl
-                      ? 'bg-[#c8ff00] font-medium text-[#111315]'
+                      ? 'bg-[#2563eb] font-medium text-white'
                       : 'bg-white/6 text-[#a3adb8] hover:bg-white/12 hover:text-white'
                   }`}
                 >
@@ -661,13 +731,13 @@ export function InspectorDrawer({
                       key={tpl.name}
                       type="button"
                       onClick={() => onLoadPresetRoutine(tpl.items)}
-                      className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-3 text-left transition-colors hover:border-[#c8ff00]/45 hover:bg-white/[0.06]"
+                      className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-3 text-left transition-colors hover:border-[#3b82f6]/45 hover:bg-white/[0.06]"
                     >
                       <div>
                         <div className="text-sm font-medium text-white">{tpl.name}</div>
                         <div className="text-xs text-[#9aa5b1]">{tpl.focus}</div>
                       </div>
-                      <span className="text-xs font-medium text-[#c8ff00]">Load</span>
+                      <span className="text-xs font-medium text-[#60a5fa]">Load</span>
                     </button>
                   ))}
                 </div>
@@ -688,8 +758,8 @@ export function InspectorDrawer({
                               onClick={() => onPlayExercise(ex)}
                               className={`truncate text-left text-sm font-medium transition-colors ${
                                 isPlayingEx
-                                  ? 'text-[#c8ff00]'
-                                  : 'text-white hover:text-[#c8ff00]'
+                                  ? 'text-[#60a5fa]'
+                                  : 'text-white hover:text-[#60a5fa]'
                               }`}
                             >
                               {ex.name}
@@ -705,7 +775,7 @@ export function InspectorDrawer({
                               type="button"
                               onClick={() => onPlayExercise(ex)}
                               aria-label={`Animate ${ex.name}`}
-                              className="flex h-7 w-7 items-center justify-center rounded-lg bg-white/8 text-[#c8ff00] hover:bg-white/15"
+                              className="flex h-7 w-7 items-center justify-center rounded-lg bg-white/8 text-[#60a5fa] hover:bg-white/15"
                             >
                               <Play className="h-3.5 w-3.5" />
                             </button>
@@ -720,35 +790,49 @@ export function InspectorDrawer({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-3 text-xs">
-                          <label className="flex items-center gap-1.5 text-[#9aa5b1]">
-                            <span>Sets</span>
-                            <input
-                              type="number"
-                              min={1}
-                              max={12}
-                              value={item.sets}
-                              onChange={(e) =>
-                                onUpdateRoutineItem(
-                                  item.exerciseId,
-                                  Math.max(1, Number(e.target.value) || 1),
-                                  item.reps,
-                                )
-                              }
-                              className="w-12 rounded-md border border-white/10 bg-[#1c2026] px-2 py-1 font-mono text-xs tabular-nums text-white focus:border-[#c8ff00]/60 focus:outline-none"
-                            />
-                          </label>
-                          <label className="flex items-center gap-1.5 text-[#9aa5b1]">
-                            <span>Reps</span>
-                            <input
-                              type="text"
-                              value={item.reps}
-                              onChange={(e) =>
-                                onUpdateRoutineItem(item.exerciseId, item.sets, e.target.value)
-                              }
-                              className="w-20 rounded-md border border-white/10 bg-[#1c2026] px-2 py-1 font-mono text-xs tabular-nums text-white focus:border-[#c8ff00]/60 focus:outline-none"
-                            />
-                          </label>
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-2.5">
+                            <label className="flex items-center gap-1.5 text-[#9aa5b1]">
+                              <span>Sets</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={12}
+                                value={item.sets}
+                                onChange={(e) =>
+                                  onUpdateRoutineItem(
+                                    item.exerciseId,
+                                    Math.max(1, Math.min(12, Number(e.target.value) || 1)),
+                                    item.reps,
+                                  )
+                                }
+                                className="w-14 rounded-md border border-white/10 bg-[#1c2026] px-2 py-1.5 font-mono text-base tabular-nums text-white focus:border-[#3b82f6]/70 focus:outline-none sm:w-12 sm:py-1 sm:text-xs"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1.5 text-[#9aa5b1]">
+                              <span>Reps</span>
+                              <input
+                                type="text"
+                                maxLength={24}
+                                value={item.reps}
+                                onChange={(e) =>
+                                  onUpdateRoutineItem(item.exerciseId, item.sets, e.target.value)
+                                }
+                                className="w-24 rounded-md border border-white/10 bg-[#1c2026] px-2 py-1.5 font-mono text-base tabular-nums text-white focus:border-[#3b82f6]/70 focus:outline-none sm:w-20 sm:py-1 sm:text-xs"
+                              />
+                            </label>
+                          </div>
+
+                          {onLogWorkout && (
+                            <button
+                              type="button"
+                              onClick={() => onLogWorkout(item.exerciseId, item.sets, item.reps)}
+                              className="flex shrink-0 items-center gap-1 rounded-md border border-[#3b82f6]/40 bg-[#3b82f6]/12 px-2 py-1 text-[11px] font-medium text-[#60a5fa] transition-colors hover:bg-[#2563eb] hover:text-white"
+                            >
+                              <Check className="h-3 w-3" />
+                              Log
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -763,6 +847,55 @@ export function InspectorDrawer({
                   >
                     Clear routine
                   </button>
+                </div>
+              </div>
+            )}
+
+            {/* Recent Workout Logs (stored locally on device) */}
+            {workoutLogs.length > 0 && (
+              <div className="space-y-2.5 border-t border-white/10 pt-4">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-[#9aa5b1]">
+                    <History className="h-3.5 w-3.5" />
+                    Recent logs
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#7a8592]">
+                    {workoutLogs.length}
+                  </span>
+                </div>
+
+                <div className="divide-y divide-white/8 rounded-xl border border-white/10 bg-[#1c2026]/60 px-3">
+                  {workoutLogs.slice(0, 8).map((log) => {
+                    const ex = EXERCISES.find((e) => e.id === log.exerciseId);
+                    const dateLabel = new Date(log.createdAtMs).toLocaleDateString(undefined, {
+                      month: 'short',
+                      day: 'numeric',
+                    });
+                    return (
+                      <div key={log.id} className="flex items-center justify-between gap-2 py-2.5">
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-medium text-white">
+                            {ex?.name ?? log.exerciseId}
+                          </div>
+                          <div className="font-mono text-[11px] tabular-nums text-[#8b96a3]">
+                            {log.setsCompleted} × {log.repsCompleted}
+                            <span className="mx-1.5 opacity-50">·</span>
+                            <span className="font-sans">{dateLabel}</span>
+                          </div>
+                        </div>
+                        {onDeleteLog && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteLog(log.id)}
+                            aria-label={`Delete log for ${ex?.name ?? log.exerciseId}`}
+                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#7a8592] hover:bg-white/10 hover:text-white"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -799,7 +932,7 @@ function ExerciseRow({
       >
         <div
           className={`truncate text-[13.5px] font-medium transition-colors ${
-            active ? 'text-[#c8ff00]' : 'text-[#f2f4f7] group-hover:text-[#c8ff00]'
+            active ? 'text-[#60a5fa]' : 'text-[#f2f4f7] group-hover:text-[#60a5fa]'
           }`}
         >
           {exercise.name}
@@ -819,7 +952,7 @@ function ExerciseRow({
           aria-label={inRoutine ? 'Remove from routine' : 'Add to routine'}
           className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
             inRoutine
-              ? 'bg-[#c8ff00]/15 text-[#c8ff00]'
+              ? 'bg-[#3b82f6]/18 text-[#60a5fa]'
               : 'text-[#8b96a3] hover:bg-white/10 hover:text-white'
           }`}
         >
@@ -831,8 +964,8 @@ function ExerciseRow({
           aria-label={`Animate ${exercise.name}`}
           className={`flex h-7 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors ${
             active
-              ? 'bg-[#c8ff00] text-[#111315]'
-              : 'bg-white/8 text-white hover:bg-[#c8ff00] hover:text-[#111315]'
+              ? 'bg-[#2563eb] text-white'
+              : 'bg-white/8 text-white hover:bg-[#2563eb] hover:text-white'
           }`}
         >
           <Play className="h-3 w-3 fill-current" />

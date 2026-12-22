@@ -1,0 +1,175 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Global Hardened Primitives ===
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidExerciseId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // === Validation Blueprints (No existing() / diff() inside) ===
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'studioTheme', 'defaultStance', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'studioTheme', 'defaultStance', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 64
+        && data.studioTheme is string
+        && data.studioTheme in ['studio', 'obsidian']
+        && data.defaultStance is string
+        && data.defaultStance in ['flex', 'neutral']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoutineItem(data, userId, exerciseId) {
+      return data.keys().hasAll(['ownerId', 'exerciseId', 'sets', 'reps', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'exerciseId', 'sets', 'reps', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidExerciseId(data.exerciseId)
+        && data.exerciseId == exerciseId
+        && data.sets is int
+        && data.sets >= 1
+        && data.sets <= 12
+        && data.reps is string
+        && data.reps.size() >= 1
+        && data.reps.size() <= 24
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkoutLog(data, userId) {
+      return data.keys().hasAll(['ownerId', 'exerciseId', 'setsCompleted', 'repsCompleted', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'exerciseId', 'setsCompleted', 'repsCompleted', 'note', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidExerciseId(data.exerciseId)
+        && data.setsCompleted is int
+        && data.setsCompleted >= 1
+        && data.setsCompleted <= 20
+        && data.repsCompleted is string
+        && data.repsCompleted.size() >= 1
+        && data.repsCompleted.size() <= 24
+        && (!('note' in data) || (data.note is string && data.note.size() <= 160))
+        && data.createdAt is timestamp;
+    }
+
+    // === User Sync Profile (Non-PII, Owner-Only) ===
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'studioTheme', 'defaultStance', 'updatedAt']);
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+
+      // === Saved Calisthenics Routine Items ===
+      match /routineItems/{exerciseId} {
+        allow get: if isValidId(userId) && isValidExerciseId(exerciseId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidExerciseId(exerciseId)
+          && isOwner(userId)
+          && isValidRoutineItem(incoming(), userId, exerciseId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidExerciseId(exerciseId)
+          && isOwner(userId)
+          && isValidRoutineItem(incoming(), userId, exerciseId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().exerciseId == existing().exerciseId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['sets', 'reps', 'updatedAt'])
+          && parentUserExists(userId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidExerciseId(exerciseId)
+          && isOwner(userId)
+          && parentUserExists(userId);
+      }
+
+      // === Append-Only Workout Session History ===
+      match /workoutLogs/{logId} {
+        allow get: if isValidId(userId) && isValidId(logId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(logId)
+          && isOwner(userId)
+          && isValidWorkoutLog(incoming(), userId)
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(logId)
+          && isOwner(userId)
+          && parentUserExists(userId);
+      }
+    }
+  }
+}

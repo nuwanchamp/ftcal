@@ -1,0 +1,57 @@
+name: Flutter Firebase App Distribution
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'flutter_app/**'
+      - '.github/workflows/firebase-app-distribution.yml'
+
+jobs:
+  build-and-distribute:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: flutter_app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Scaffold missing platform files
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create . --platforms=android --project-name vecta_form_mobile --org com.vectaform.app
+          fi
+          flutter pub get
+
+      - name: Build release APK
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+        run: |
+          URL="${APP_URL:-https://ais-pre-kwn54ro4cglgs4pyhtzpx5-969863712556.europe-west2.run.app}"
+          flutter build apk --release --dart-define="APP_URL=${URL}"
+
+      - name: Upload to Firebase App Distribution
+        if: ${{ secrets.FIREBASE_APP_ID != '' && secrets.FIREBASE_SERVICE_ACCOUNT != '' }}
+        uses: wzieba/Firebase-Distribution-Github-Action@v1
+        with:
+          appId: ${{ secrets.FIREBASE_APP_ID }}
+          serviceCredentialsFileContent: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          groups: testers
+          file: flutter_app/build/app/outputs/flutter-apk/app-release.apk
+          releaseNotes: "Automated build from ${{ github.sha }}"

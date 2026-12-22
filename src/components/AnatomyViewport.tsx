@@ -191,6 +191,7 @@ export function AnatomyViewport({
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
+    renderer.domElement.style.touchAction = 'none';
     container.appendChild(renderer.domElement);
 
     const handleContextLost = (e: Event) => {
@@ -207,23 +208,27 @@ export function AnatomyViewport({
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
     const textures = createAnatomyTextures(maxAniso);
 
-    scene.background = textures.studioBackdropStudio;
-    scene.fog = new THREE.Fog(0xf1f1f1, 8, 18);
+    const isDarkInit = propsRef.current.studioTheme === 'obsidian';
+    scene.background = isDarkInit
+      ? textures.studioBackdropObsidian
+      : textures.studioBackdropStudio;
+    scene.fog = new THREE.Fog(isDarkInit ? 0x14171a : 0xf1f1f1, 8, 18);
 
     // Studio Environment Reflection
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
     scene.environment = envTarget.texture;
-    scene.environmentIntensity = 0.32;
+    scene.environmentIntensity = isDarkInit ? 1.0 : 0.32;
     pmremGenerator.dispose();
 
+    const initialAspect = container.clientWidth / Math.max(1, container.clientHeight);
     const camera = new THREE.PerspectiveCamera(
-      34,
-      container.clientWidth / Math.max(1, container.clientHeight),
+      initialAspect < 0.72 ? 42 : 34,
+      initialAspect,
       0.1,
       40,
     );
-    camera.position.set(0.5, 1.32, 3.4);
+    camera.position.set(0.5, 1.32, initialAspect < 0.72 ? 3.8 : 3.4);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
@@ -242,10 +247,14 @@ export function AnatomyViewport({
     controls.addEventListener('start', cancelTransition);
 
     // Sculptural 3-Point Studio Lighting Rig + Strong Dual Rim Highlights
-    const hemiLight = new THREE.HemisphereLight(0xffffff, 0x6f7174, 0.6);
+    const hemiLight = new THREE.HemisphereLight(
+      isDarkInit ? 0xd9e4f0 : 0xffffff,
+      isDarkInit ? 0x181b1f : 0x6f7174,
+      isDarkInit ? 0.52 : 0.6,
+    );
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 2.1);
+    const keyLight = new THREE.DirectionalLight(0xffffff, isDarkInit ? 1.95 : 2.1);
     keyLight.position.set(3.2, 5.2, 3.8);
     keyLight.castShadow = !isSoftwareGl;
     keyLight.shadow.mapSize.set(1024, 1024);
@@ -263,11 +272,11 @@ export function AnatomyViewport({
     fillLight.position.set(-3.8, 2.6, 2.4);
     scene.add(fillLight);
 
-    const rimLightL = new THREE.DirectionalLight(0xffffff, 0.75);
+    const rimLightL = new THREE.DirectionalLight(0xffffff, isDarkInit ? 2.35 : 0.75);
     rimLightL.position.set(-2.5, 3.8, -3.2);
     scene.add(rimLightL);
 
-    const rimLightR = new THREE.DirectionalLight(0xffffff, 0.6);
+    const rimLightR = new THREE.DirectionalLight(0xffffff, isDarkInit ? 1.85 : 0.6);
     rimLightR.position.set(2.5, 3.4, -3.0);
     scene.add(rimLightR);
 
@@ -278,7 +287,7 @@ export function AnatomyViewport({
     // === Studio Floor & Grounding ===
     const floorGeo = new THREE.CircleGeometry(10, 64);
     const floorMat = new THREE.MeshStandardMaterial({
-      color: 0xe9e9e9,
+      color: isDarkInit ? 0x1a1d21 : 0xe9e9e9,
       roughness: 0.9,
       metalness: 0.08,
     });
@@ -289,9 +298,9 @@ export function AnatomyViewport({
 
     const ringGeo = new THREE.RingGeometry(0.92, 0.934, 72);
     const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x9a9a9a,
+      color: isDarkInit ? 0xffffff : 0x9a9a9a,
       transparent: true,
-      opacity: 0.22,
+      opacity: isDarkInit ? 0.2 : 0.22,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -2,
@@ -381,12 +390,14 @@ export function AnatomyViewport({
     const handlePointerUp = (ev: PointerEvent) => {
       const dx = ev.clientX - pointerDownX;
       const dy = ev.clientY - pointerDownY;
-      if (dx * dx + dy * dy > 25) return;
+      const maxSq = ev.pointerType === 'touch' ? 121 : 25;
+      if (dx * dx + dy * dy > maxSq) return;
       const hitSub = pickSubMuscleAtPointer(ev);
       if (hitSub) propsRef.current.onSelectSubMuscle(hitSub);
     };
 
     const handlePointerMove = (ev: PointerEvent) => {
+      if (ev.pointerType === 'touch') return;
       const now = performance.now();
       if (now - lastMoveCheck < 50) return;
       lastMoveCheck = now;
@@ -405,7 +416,9 @@ export function AnatomyViewport({
       if (!container) return;
       const w = Math.max(1, container.clientWidth);
       const h = Math.max(1, container.clientHeight);
-      camera.aspect = w / h;
+      const aspect = w / h;
+      camera.aspect = aspect;
+      camera.fov = aspect < 0.72 ? 42 : 34;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
     };
@@ -622,15 +635,19 @@ export function AnatomyViewport({
       // 5. Smooth camera preset transitions & drawer offset centering
       const isDesktop = container.clientWidth >= 1024;
       const drawerShiftX = state.drawerOpen && isDesktop ? 0.44 : 0;
+      // On mobile/tablet with the bottom sheet open, lower target.y slightly so the figure lifts above the sheet
+      const mobileSheetShiftY = state.drawerOpen && !isDesktop ? -0.34 : 0;
+      const distScale = !isDesktop && container.clientWidth / Math.max(1, container.clientHeight) < 0.72 ? 1.12 : 1;
 
       if (camTransitionRef.current.active) {
         const t = camTransitionRef.current;
         const sinP = Math.sin(t.polar);
-        _desiredTarget.set(drawerShiftX, t.targetY, 0);
+        const effDist = t.distance * distScale;
+        _desiredTarget.set(drawerShiftX, Math.max(0.35, t.targetY + mobileSheetShiftY), 0);
         _desiredCamPos.set(
-          _desiredTarget.x + t.distance * sinP * Math.sin(t.azimuth),
-          _desiredTarget.y + t.distance * Math.cos(t.polar),
-          _desiredTarget.z + t.distance * sinP * Math.cos(t.azimuth),
+          _desiredTarget.x + effDist * sinP * Math.sin(t.azimuth),
+          _desiredTarget.y + effDist * Math.cos(t.polar),
+          _desiredTarget.z + effDist * sinP * Math.cos(t.azimuth),
         );
         camera.position.lerp(_desiredCamPos, Math.min(1, delta * 5.2));
         controls.target.lerp(_desiredTarget, Math.min(1, delta * 5.8));
@@ -673,11 +690,18 @@ export function AnatomyViewport({
             const h = container.clientHeight;
             const sx = (_projVec.x * 0.5 + 0.5) * w;
             const sy = (-_projVec.y * 0.5 + 0.5) * h;
-            const rightLimit = state.drawerOpen && isDesktop ? w - 455 : w - 210;
-            const placeRight = sx < 210 || (sx < w * 0.44 && subInfo.labelSide === 'right');
-            const desiredX = placeRight ? sx + 26 : sx - 165;
-            const clampedX = Math.max(24, Math.min(rightLimit, desiredX));
-            const clampedY = Math.max(82, Math.min(h - 116, sy - 14));
+            const labelMaxW = isDesktop ? 190 : 156;
+            const minX = 14;
+            const rightLimit = state.drawerOpen && isDesktop
+              ? Math.max(minX, w - 455)
+              : Math.max(minX, w - labelMaxW - 14);
+            const placeRight = sx < w * 0.48 || (!isDesktop && sx < labelMaxW + 24);
+            const desiredX = placeRight ? sx + (isDesktop ? 26 : 16) : sx - (labelMaxW - 20);
+            const clampedX = Math.max(minX, Math.min(rightLimit, desiredX));
+            const maxY = state.drawerOpen && !isDesktop
+              ? Math.max(76, h * 0.5 - 48)
+              : h - 136;
+            const clampedY = Math.max(72, Math.min(maxY, sy - 14));
             labelEl.style.transform = `translate3d(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0)`;
             labelEl.style.opacity = '1';
             labelTextRef.current.textContent = (parentInfo ? parentInfo.name : subInfo.name).toUpperCase();
@@ -737,21 +761,21 @@ export function AnatomyViewport({
       {/* Minimalist floating 3D projected anatomy label */}
       <div
         ref={labelRef}
-        className="pointer-events-none fixed left-0 top-0 z-10 flex max-w-[190px] flex-col transition-opacity duration-150"
+        className="pointer-events-none fixed left-0 top-0 z-10 flex max-w-[156px] flex-col transition-opacity duration-150 sm:max-w-[190px]"
         style={{ opacity: 0, willChange: 'transform, opacity' }}
       >
         <span
           ref={labelTextRef}
-          className="font-display text-sm font-semibold tracking-[0.14em] text-[#f4f6f8] [text-shadow:0_1px_3px_rgba(0,0,0,0.85),0_0_10px_rgba(0,0,0,0.45)]"
+          className="font-display text-xs font-semibold tracking-[0.12em] text-[#f4f6f8] [text-shadow:0_1px_3px_rgba(0,0,0,0.85),0_0_10px_rgba(0,0,0,0.45)] sm:text-sm sm:tracking-[0.14em]"
         />
         <span
           ref={labelSubRef}
-          className="text-[11px] font-medium text-[#ff6a5c] [text-shadow:0_1px_3px_rgba(0,0,0,0.85)]"
+          className="text-[10px] font-medium text-[#ff6a5c] [text-shadow:0_1px_3px_rgba(0,0,0,0.85)] sm:text-[11px]"
         />
       </div>
 
       {/* Model credit required by the CC BY-SA license (see public/models/ATTRIBUTION.md) */}
-      <p className="pointer-events-none absolute bottom-1 left-1/2 z-0 -translate-x-1/2 whitespace-nowrap text-[10px] text-[#7d848c]">
+      <p className="pointer-events-none absolute bottom-[max(4px,env(safe-area-inset-bottom))] left-1/2 z-0 max-w-[92vw] -translate-x-1/2 truncate whitespace-nowrap text-[9px] text-[#7d848c] sm:text-[10px]">
         Anatomy adapted from BodyParts3D, © DBCLS,{' '}
         <a
           className="pointer-events-auto underline decoration-dotted underline-offset-2 hover:text-[#a3adb8]"
@@ -765,9 +789,18 @@ export function AnatomyViewport({
 
       {/* Minimal loading overlay while local 177-muscle GLB initializes */}
       {isLoading && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#e9e9e9]/60">
-          <div className="text-center">
-            <p className="font-display text-sm font-medium tracking-wide text-[#2a2d31]">
+        <div
+          className={`pointer-events-none absolute inset-0 z-20 flex items-center justify-center ${
+            studioTheme === 'obsidian' ? 'bg-[#14171a]/80' : 'bg-[#e9e9e9]/60'
+          }`}
+        >
+          <div className="flex flex-col items-center gap-3 text-center">
+            <div className="h-6 w-6 animate-spin rounded-full border-2 border-[#3b82f6]/30 border-t-[#3b82f6]" />
+            <p
+              className={`font-display text-sm font-medium tracking-wide ${
+                studioTheme === 'obsidian' ? 'text-[#e2e8f0]' : 'text-[#2a2d31]'
+              }`}
+            >
               Loading anatomical figure…
             </p>
           </div>
